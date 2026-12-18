@@ -1,0 +1,749 @@
+"""One asynchronous IPC v2 user account shared by config jobs and Bot commands."""
+import asyncio
+import copy
+import os
+import re
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from .client import DownloadCancelled, DownloadResult, _EXECUTABLE
+from .protocol import Connection, PipeLost, SendUnknown, UserError, decimal
+
+_FATAL = frozenset(
+    (
+        "unauthorized",
+        "auth_key_duplicated",
+        "session_mismatch",
+        "account_mismatch",
+        "identity_mismatch",
+        "invalid_session",
+        "dpapi",
+        "unsafe_profile",
+        "invalid_vault",
+        "invalid_key_file",
+        "profile_in_use",
+        "protocol",
+        "unexpected_response",
+        "protocol_version",
+        "missing_capability",
+        "transport_flood",
+        "worker_not_reaped",
+        "missing_profile",
+        "missing_session",
+        "missing_proxy",
+        "invalid_proxy",
+        "unsupported_proxy",
+        "invalid_cooldown",
+        "read_cooldown",
+        "write_cooldown",
+    )
+)
+
+
+def loopback(proxy):
+    if proxy == "saved":
+        return proxy
+    match = re.fullmatch(r"socks5://127[.]0[.]0[.]1:([0-9]{1,5})", proxy or "")
+    if not match or not 0 < int(match[1]) <= 65535:
+        raise ValueError("invalid_proxy")
+    return proxy
+
+
+def peer(value):
+    if type(value) not in (str, int) or not value or len(str(value)) > 64:
+        raise ValueError("invalid_peer")
+    return str(value)
+
+
+def _positive(value):
+    if type(value) is not int or not 0 < value < 2**31:
+        raise ValueError("invalid_message_id")
+    return value
+
+
+class UserClient:
+    """Create in the application loop. Startup never asks for a second login."""
+
+    def __init__(
+        self,
+        root,
+        *,
+        proxy="saved",
+        user_id=None,
+        api_id=None,
+        binding=None,
+        start_timeout=120,
+        connections=None,
+        schedule="priority",
+    ):
+        self.root = Path(os.path.abspath(root))
+        self.proxy = loopback(proxy)
+        if user_id is not None:
+            user_id = str(decimal(str(user_id), positive=True))
+        if api_id is not None:
+            _positive(api_id)
+        if schedule not in ("priority", "single"):
+            raise ValueError("invalid_schedule")
+        limit = 8
+        if connections is None:
+            connections = limit
+        if type(connections) is not int or not 1 <= connections <= limit:
+            raise ValueError("invalid_connections")
+        self.schedule = schedule
+        self.connections = connections
+        self._command = (
+            str(_EXECUTABLE),
+            "--user",
+            "--proxy",
+            self.proxy,
+            "--cache-media-auth",
+            "--schedule",
+            schedule,
+            "--connections",
+            str(connections),
+        )
+        if binding is not None and (
+            not isinstance(binding, str) or not re.fullmatch("[a-f0-9]{64}", binding)
+        ):
+            raise ValueError("invalid_binding")
+        self._hello = dict(
+            root=str(self.root),
+            expected_user_id=user_id,
+            api_id=api_id,
+            expected_binding=binding,
+        )
+        self._start_timeout = start_timeout
+        self._life = asyncio.Lock()
+        self._queries = asyncio.Semaphore(4)
+        self._slots = 4 if schedule == "priority" else 1
+        self._outputs = set()
+        self._waiting = {}
+        self._changed = None
+        self._writes = asyncio.Lock()
+        self._closed = asyncio.Event()
+        self._connection = None
+        self._starting = None
+        self._attempted = False
+        self._fatal = None
+        self._recoveries = deque()
+        self.identity = None
+
+    @property
+    def binding(self):
+        return self._hello["expected_binding"]
+
+    @property
+    def pid(self):
+        c = self._connection
+        return c.proc.pid if c and c.alive else None
+
+    async def __aenter__(self):
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_):
+        await self.close()
+
+    async def start(self):
+        try:
+            await self._get()
+        except UserError as exc:
+            if str(exc) not in {
+                "network",
+                "rpc_timeout",
+                "sender_dropped",
+                "dc_timeout",
+                "login_timeout",
+            }:
+                raise
+            # Authentication is restored, never repeated. _get closes the old
+            # process and applies the same backoff budget as runtime recovery.
+            await self._get()
+        return dict(self.identity)
+
+    async def _get(self):
+        async with self._life:
+            if self._closed.is_set():
+                raise UserError("closed")
+            old = self._connection
+            if old and old.alive and not self._fatal:
+                return old
+            if old:
+                had_error = old.broken
+                await old.close()
+                self._connection = None
+                if had_error and not isinstance(had_error, PipeLost):
+                    self._fatal = str(had_error)
+                    raise UserError(self._fatal)
+            if self._fatal:
+                raise UserError(self._fatal)
+            if self._attempted:
+                now = time.monotonic()
+                while self._recoveries and self._recoveries[0] < now - 60:
+                    self._recoveries.popleft()
+                if len(self._recoveries) >= 3:
+                    raise UserError("restart_budget")
+                self._recoveries.append(now)
+                try:
+                    await asyncio.wait_for(
+                        self._closed.wait(), 0.25 * (2 ** (len(self._recoveries) - 1))
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            if self._closed.is_set():
+                raise UserError("closed")
+            self._attempted = True
+            c = Connection()
+            self._starting = asyncio.create_task(c.open(self._command, self._hello))
+            try:
+                identity = await asyncio.wait_for(self._starting, self._start_timeout)
+                if self._closed.is_set():
+                    raise UserError("closed")
+            except BaseException as exc:
+                await c.close()
+                if isinstance(exc, asyncio.TimeoutError):
+                    raise UserError("startup_timeout") from None
+                if isinstance(exc, UserError) and str(exc) in _FATAL:
+                    self._fatal = str(exc)
+                raise
+            finally:
+                self._starting = None
+            self._connection = c
+            self.identity = identity
+            self._hello["expected_user_id"] = identity["id"]
+            self._hello["expected_binding"] = c.binding
+            return c
+
+    async def close(self):
+        self._closed.set()
+        self._wake_transfers()
+        if self._starting and not self._starting.done():
+            self._starting.cancel()
+        async with self._life:
+            if self._connection:
+                await self._connection.close()
+                self._connection = None
+
+    async def _call(
+        self,
+        request,
+        *,
+        timeout=120,
+        progress=None,
+        cancelled=None,
+        paused=None,
+        write=False,
+        before_write=None,
+    ):
+        for attempt in range(2):
+            if cancelled and cancelled():
+                raise DownloadCancelled("cancelled")
+            if paused and paused():
+                raise UserError("cancelled")
+            c = await self._get()
+            if cancelled and cancelled():
+                raise DownloadCancelled("cancelled")
+            if paused and paused():
+                raise UserError("cancelled")
+            # submit may lose the pipe while queued behind the writer lock.
+            # Only its synchronous pre-write hook crosses the ambiguity boundary.
+            dispatched = False
+
+            def mark_dispatch():
+                nonlocal dispatched
+                if before_write is not None:
+                    before_write()
+                dispatched = True
+
+            try:
+                number, future, interrupted = await c.submit(
+                    request, progress, mark_dispatch if write else before_write
+                )
+                started = heartbeat = time.monotonic()
+                health = None
+                try:
+                    if interrupted:
+                        raise asyncio.CancelledError
+                    while not future.done():
+                        now = time.monotonic()
+                        if (
+                            self._closed.is_set()
+                            or (cancelled and cancelled())
+                            or (paused and paused())
+                        ):
+                            return await c.cancel(number, future, propagate=not write)
+                        if timeout and now - started >= timeout:
+                            try:
+                                return await c.cancel(number, future)
+                            except UserError as exc:
+                                if str(exc) == "cancelled":
+                                    raise UserError("timeout") from None
+                                raise
+                        if health and health.done():
+                            try:
+                                health.result()
+                            except UserError as exc:
+                                if str(exc) != "busy":
+                                    # A ping is not a receipt. Fail the generation,
+                                    # never classify its error as a send outcome.
+                                    c._fail(
+                                        exc
+                                        if str(exc) in _FATAL
+                                        else PipeLost("heartbeat")
+                                    )
+                                    raise c.broken
+                            health = None
+                        if not health and now - heartbeat >= 20:
+                            health = asyncio.create_task(c.control("ping"))
+                            heartbeat = now
+                        delay = 0.2 if cancelled or paused else 2
+                        await asyncio.wait(
+                            (future, health) if health else (future,),
+                            timeout=delay,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    return future.result()
+                except asyncio.CancelledError:
+                    try:
+                        result = await c.cancel(number, future)
+                        if write:
+                            return result
+                    except UserError as error:
+                        if write or str(error) in _FATAL:
+                            raise
+                    raise
+                finally:
+                    if health:
+                        health.cancel()
+                        await asyncio.gather(health, return_exceptions=True)
+            except PipeLost as exc:
+                if write:
+                    if not dispatched:
+                        raise UserError("send_not_sent") from None
+                    raise SendUnknown("send_unknown") from None
+                if self._closed.is_set() or (cancelled and cancelled()):
+                    raise DownloadCancelled("cancelled") from None
+                if attempt:
+                    raise exc
+            except UserError as exc:
+                if str(exc) in _FATAL:
+                    self._fatal = str(exc)
+                    c._fail(exc)
+                if (
+                    write
+                    and dispatched
+                    and str(exc)
+                    in {
+                        "timeout",
+                        "cancelled",
+                        "protocol",
+                        "unexpected_response",
+                        "send_unknown",
+                    }
+                ):
+                    raise SendUnknown("send_unknown") from None
+                raise
+
+    async def status(self, *, restart=True, timeout=10):
+        """Read the live generation only when restart=False."""
+        c = (await self._get()) if restart else self._connection
+        if not c or not c.alive:
+            raise PipeLost("worker_unavailable")
+        return await c.control("status", timeout=timeout)
+
+    async def ping(self):
+        return await (await self._get()).control("ping")
+
+    async def _query(self, method, **args):
+        async with self._queries:
+            return await self._call({"op": "read", "args": dict(method=method, **args)})
+
+    async def resolve_chat(self, chat, *, linked=False):
+        return await self._query("resolve_chat", peer=peer(chat), linked=linked)
+
+    async def messages(self, chat, ids):
+        ids = [_positive(i) for i in ids]
+        if len(ids) > 4096:
+            raise ValueError("too_many_messages")
+        unique = list(dict.fromkeys(ids))
+        result = {}
+
+        async def fetch(batch):
+            try:
+                rows = await self._query("messages", peer=peer(chat), ids=batch)
+            except UserError as exc:
+                if str(exc) != "message_too_large" or len(batch) < 2:
+                    raise
+                half = len(batch) // 2
+                await fetch(batch[:half])
+                await fetch(batch[half:])
+                return
+            if not isinstance(rows, list) or len(rows) != len(batch):
+                raise UserError("invalid_messages")
+            for number, item in zip(batch, rows):
+                if item is not None and (
+                    not isinstance(item, dict) or item.get("id") != number
+                ):
+                    raise UserError("wrong_message")
+                result[number] = item
+
+        for start in range(0, len(unique), 32):
+            await fetch(unique[start : start + 32])
+        return [result[i] for i in ids]
+
+    async def history(self, chat, *, cursor=0, end=0, ascending=True, limit=0):
+        """The ascending cursor and end are inclusive. Descending cursor is exclusive."""
+        if (
+            not all(type(v) is int and 0 <= v < 2**31 for v in (cursor, end, limit))
+            or type(ascending) is not bool
+        ):
+            raise ValueError("invalid_range")
+        remaining = limit or 2**31 - 1
+        key = peer(chat)
+        while remaining:
+            count = min(32, remaining)
+            page = await self._query(
+                "history",
+                peer=key,
+                page=dict(cursor=cursor, end=end, ascending=ascending, limit=count),
+            )
+            if (
+                not isinstance(page, dict)
+                or not isinstance(page.get("items"), list)
+                or len(page["items"]) > count
+                or "next_cursor" not in page
+            ):
+                raise UserError("invalid_history")
+            previous = cursor - 1 if ascending else cursor or (2**31)
+            for row in page["items"]:
+                mid = row.get("id") if isinstance(row, dict) else None
+                if (
+                    type(mid) is not int
+                    or not 0 < mid < 2**31
+                    or (end and mid > end)
+                    or (mid <= previous if ascending else mid >= previous)
+                ):
+                    raise UserError("history_not_advancing")
+                previous = mid
+                remaining -= 1
+                yield row
+            following = page["next_cursor"]
+            if following is None:
+                return
+            if (
+                type(following) is not int
+                or not 0 < following < 2**31
+                or (ascending and (following <= cursor or following <= previous))
+                or (
+                    not ascending
+                    and (following > previous or (cursor and following >= cursor))
+                )
+            ):
+                raise UserError("history_not_advancing")
+            cursor = following
+
+    async def album(self, chat, message_id):
+        return await self._query(
+            "album", peer=peer(chat), message_id=_positive(message_id)
+        )
+
+    async def discussion(self, chat, message_id):
+        return await self._query(
+            "discussion", peer=peer(chat), message_id=_positive(message_id)
+        )
+
+    async def permissions(self, chat, member):
+        return await self._query("permissions", peer=peer(chat), member=peer(member))
+
+    def item(self, chat, message_id, media_id, size, output):
+        target = Path(os.path.abspath(output))
+        try:
+            relative = target.relative_to(self.root).as_posix()
+        except ValueError:
+            raise ValueError("unsafe_path") from None
+        if (
+            type(size) is not int
+            or not 0 < size <= 8 * 2**30
+            or not isinstance(media_id, str)
+            or not re.fullmatch(r"(?:photo|document):-?[1-9][0-9]{0,18}", media_id)
+        ):
+            raise ValueError("invalid_media")
+        decimal(media_id.split(":")[1])
+        return dict(
+            peer=str(decimal(peer(chat))),
+            message_id=_positive(message_id),
+            media_id=media_id,
+            size=size,
+            path=relative,
+        )
+
+    def _wake_transfers(self):
+        if self._changed is not None:
+            self._changed.set_result(None)
+            self._changed = None
+
+    @asynccontextmanager
+    async def _transfer(self, path, cancelled, paused):
+        # Keep arrival order among distinct, writable paths. A duplicate does
+        # not occupy one of the worker slots while the original is draining.
+        key = os.path.normcase(os.path.normpath(path))
+        token = object()
+        self._waiting[token] = key
+        try:
+            while True:
+                if self._closed.is_set() or (cancelled and cancelled()):
+                    raise DownloadCancelled("cancelled")
+                if paused and paused():
+                    yield False
+                    return
+                if len(self._outputs) < self._slots:
+                    first = next(
+                        (t for t, k in self._waiting.items() if k not in self._outputs),
+                        None,
+                    )
+                    if first is token:
+                        break
+                if self._changed is None:
+                    self._changed = asyncio.get_running_loop().create_future()
+                # asyncio.wait leaves the shared wakeup intact on cancellation.
+                await asyncio.wait(
+                    (self._changed,), timeout=0.2 if cancelled or paused else None
+                )
+        finally:
+            del self._waiting[token]
+            self._wake_transfers()
+        self._outputs.add(key)
+        try:
+            yield True
+        finally:
+            self._outputs.remove(key)
+            self._wake_transfers()
+
+    async def download(
+        self,
+        chat,
+        message_id,
+        media_id,
+        size,
+        output,
+        *,
+        progress=None,
+        cancelled=None,
+        paused=None,
+    ):
+        args = self.item(chat, message_id, media_id, size, output)
+        while True:
+            if self._closed.is_set() or (cancelled and cancelled()):
+                raise DownloadCancelled("cancelled")
+            if paused and paused():
+                await asyncio.sleep(0.20)
+                continue
+            async with self._transfer(args["path"], cancelled, paused) as acquired:
+                if not acquired:
+                    continue
+                was_paused = False
+
+                def pause():
+                    nonlocal was_paused
+                    was_paused = bool(paused and paused())
+                    return was_paused
+
+                def notify(event):
+                    n = event.get("bytes")
+                    if (
+                        progress
+                        and type(n) is int
+                        and 0 <= n <= size
+                        and event.get("total") == size
+                    ):
+                        progress(n, size)
+
+                try:
+                    result = await self._call(
+                        {"op": "download", "args": args},
+                        timeout=None,
+                        progress=notify,
+                        cancelled=cancelled,
+                        paused=pause,
+                    )
+                except UserError as exc:
+                    if str(exc) != "cancelled":
+                        raise
+                    if (
+                        was_paused
+                        and not self._closed.is_set()
+                        and not (cancelled and cancelled())
+                    ):
+                        continue
+                    raise DownloadCancelled("cancelled") from None
+                if (
+                    not isinstance(result, dict)
+                    or type(result.get("bytes")) is not int
+                    or result["bytes"] != size
+                    or not isinstance(result.get("sha256"), str)
+                    or not re.fullmatch("[0-9a-f]{64}", result["sha256"])
+                    or type(result.get("skipped")) is not bool
+                    or type(result.get("reused_bytes")) is not int
+                    or not 0 <= result["reused_bytes"] <= size
+                ):
+                    raise UserError("invalid_receipt")
+                path = self.root / args["path"]
+                if not path.is_file() or path.stat().st_size != size:
+                    raise UserError("missing_output")
+                return DownloadResult(
+                    path,
+                    size,
+                    result["sha256"],
+                    result["skipped"],
+                    result["reused_bytes"],
+                )
+
+    async def deliver(
+        self,
+        journal,
+        source,
+        target,
+        members,
+        *,
+        mode="copy",
+        reply=None,
+        topic=None,
+        source_topic=None,
+        progress=None,
+        cancelled=None,
+        cleanup=False,
+    ):
+        """Persist before dispatch. An ambiguous write is never repeated automatically."""
+        source = str(decimal(peer(source)))
+        target = str(decimal(peer(target)))
+        if mode not in ("copy", "forward", "upload") or not isinstance(members, list):
+            raise ValueError("invalid_delivery")
+        if topic is not None:
+            _positive(topic)
+            if topic == 1:
+                raise ValueError("invalid_topic")
+        if source_topic is not None:
+            _positive(source_topic)
+        if reply is not None:
+            _positive(reply)
+        payload = dict(
+            mode=mode,
+            source=source,
+            target=target,
+            members=copy.deepcopy(members),
+            topic=topic,
+            reply=reply,
+        )
+        async with self._writes:
+            await self._get()
+            if journal.account != int(self.identity["id"]) or journal.binding not in (
+                None,
+                self.binding,
+            ):
+                raise UserError("account_mismatch")
+            if cancelled and cancelled():
+                raise DownloadCancelled("cancelled")
+            key, body, ids = journal.begin(payload)
+            if body is not None:
+                # A source constraint guards the RPC, not the user's delivery
+                # intent. Preserve fingerprints and random IDs from prior runs.
+                if source_topic is not None:
+                    body["source_scope"] = {"id": source_topic, "forum": True}
+                submitted = False
+
+                def dispatch():
+                    nonlocal submitted
+                    if cancelled and cancelled():
+                        raise DownloadCancelled("cancelled")
+                    submitted = True
+
+                try:
+                    receipt = await self._call(
+                        {"op": "send", "args": body},
+                        write=True,
+                        before_write=dispatch,
+                        timeout=None,
+                        cancelled=cancelled,
+                        progress=progress,
+                    )
+                except BaseException as exc:
+                    if not submitted or (
+                        isinstance(exc, UserError)
+                        and str(exc) in ("flood_wait", "send_not_sent")
+                    ):
+                        journal.finish(key, retryable=True)
+                        raise
+                    rejected = isinstance(exc, UserError) and str(exc) in {
+                        "invalid_delivery",
+                        "invalid_upload_size",
+                        "no_message",
+                        "invalid_album",
+                        "invalid_topic",
+                        "invalid_entity",
+                        "source_changed",
+                        "media_changed",
+                        "text_forbidden",
+                        "media_forbidden",
+                        "content_protected",
+                        "write_forbidden",
+                        "caption_too_long",
+                        "text_too_long",
+                        "send_rejected",
+                        "upload_rejected",
+                        "missing_receipt",
+                        "sha256_mismatch",
+                        "size_mismatch",
+                        "unsupported_media",
+                        "unsupported_message",
+                        "empty_text",
+                        "request_too_large",
+                        "missing_output",
+                        "unsafe_file",
+                        "unsafe_path",
+                        "invalid_request",
+                        "invalid_mention",
+                        "no_media",
+                        "upload_unconfirmed",
+                        "read_upload",
+                    }
+                    if isinstance(exc, UserError) and str(exc) == "send_cancelled":
+                        journal.finish(key, retryable=True)
+                        raise DownloadCancelled("cancelled") from None
+                    journal.finish(key, rejected=rejected)
+                    if not rejected and isinstance(exc, Exception):
+                        raise SendUnknown("send_unknown") from None
+                    raise
+                ids = receipt.get("ids") if isinstance(receipt, dict) else None
+                if (
+                    journal.finish(key, ids if isinstance(ids, list) else [])
+                    != "confirmed"
+                ):
+                    raise SendUnknown("send_unknown")
+            retained = []
+            if cleanup and mode == "upload" and not (cancelled and cancelled()):
+                for m in payload["members"]:
+                    try:
+                        item = dict(
+                            peer=source,
+                            message_id=m["message_id"],
+                            media_id=m["media_id"],
+                            size=m["size"],
+                            path=m["file"]["path"],
+                        )
+                        ack = await self._call(
+                            {
+                                "op": "cleanup",
+                                "args": {"item": item, "sha256": m["file"]["sha256"]},
+                            },
+                            write=True,
+                            timeout=None,
+                        )
+                        if ack is not True:
+                            retained.append(m["message_id"])
+                    except (UserError, DownloadCancelled, OSError):
+                        retained.append(m["message_id"])
+            return dict(
+                operation_id=key, ids=ids, duplicate=body is None, retained=retained
+            )

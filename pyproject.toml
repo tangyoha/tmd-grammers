@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tmd-grammers"
+version = "0.6.0"
+description = "Async Python client and a local Grammers user-session worker for Windows, Linux and macOS"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", "third_party/grammers/LICENSE-MIT", "third_party/grammers/LICENSE-APACHE"]
+readme = "README.md"
+
+[tool.hatch.build.targets.wheel]
+only-include = [
+    "python/tmd_grammers/__init__.py",
+    "python/tmd_grammers/client.py",
+    "python/tmd_grammers/login.py",
+    "python/tmd_grammers/protocol.py",
+    "python/tmd_grammers/user.py",
+    "python/tmd_grammers/journal.py",
+    "python/tmd_grammers/reconcile.py",
+]
+sources = ["python"]
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
+[tool.hatch.build.targets.sdist]
+only-include = ["pyproject.toml", "LICENSE", "README.md"]

@@ -1,0 +1,331 @@
+use super::{
+    Service,
+    paths::{self, Output},
+};
+use crate::{Result, queue};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tdl_rust::{telegram, transfer, user::canonical};
+use tokio::sync::watch;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Item {
+    pub peer: String,
+    pub message_id: i32,
+    pub media_id: String,
+    pub size: u64,
+    pub path: String,
+}
+
+impl Item {
+    fn validate(&self) -> Result<()> {
+        let (kind, id) = self.media_id.split_once(':').ok_or("invalid_media")?;
+        if !matches!(kind, "photo" | "document")
+            || canonical(id).is_err()
+            || canonical(&self.peer).is_err()
+            || self.size == 0
+            || self.size > (8u64 << 30)
+            || self.message_id <= 0
+        {
+            return Err("invalid_job");
+        }
+        Ok(())
+    }
+    pub fn key(&self, user_id: i64, path: &Path) -> Result<String> {
+        self.validate()?;
+        let mut key = Sha256::new();
+        key.update(b"tmd-ipc-v2\0");
+        key.update(user_id.to_le_bytes());
+        key.update(canonical(&self.peer)?.to_le_bytes());
+        key.update(self.message_id.to_le_bytes());
+        key.update(self.size.to_le_bytes());
+        key.update(self.media_id.as_bytes());
+        key.update([0]);
+        #[cfg(windows)]
+        key.update(path.to_string_lossy().to_lowercase().as_bytes());
+        #[cfg(unix)]
+        key.update(path.as_os_str().as_encoded_bytes());
+        Ok(format!("{:x}", key.finalize()))
+    }
+}
+
+pub(super) fn receipt(path: &Path, key: &str) -> PathBuf {
+    path.with_file_name(format!(".tdl-{key}.sha256"))
+}
+
+pub(super) fn check(path: &Path, key: &str) -> Result<queue::Check> {
+    let target = receipt(path, key);
+    let Some(mut file) = paths::regular(&target)? else {
+        return Ok(queue::Check::Record(target));
+    };
+    let mut bytes = [0u8; 64];
+    if file.metadata().map_err(|_| "read_queue_hash")?.len() != 64 {
+        return Err("invalid_queue_hash");
+    }
+    file.read_exact(&mut bytes).map_err(|_| "read_queue_hash")?;
+    let digest = String::from_utf8(bytes.to_vec()).map_err(|_| "invalid_queue_hash")?;
+    if !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid_queue_hash");
+    }
+    Ok(queue::Check::Expected(digest.to_ascii_lowercase()))
+}
+
+fn complete(
+    path: &Path,
+    check: &queue::Check,
+    size: u64,
+    stop: watch::Receiver<bool>,
+) -> Result<Option<Value>> {
+    let Some(mut file) = paths::regular(path)? else {
+        return Ok(None);
+    };
+    if !matches!(check, queue::Check::Expected(_)) {
+        return Err("output_exists");
+    }
+    if file.metadata().map_err(|_| "read_result")?.len() != size {
+        return Err("size_mismatch");
+    }
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut hash = Sha256::new();
+    let mut count = 0;
+    loop {
+        if *stop.borrow() {
+            return Err("cancelled");
+        }
+        let n = file.read(&mut buf).map_err(|_| "read_result")?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        count += n as u64;
+    }
+    if count != size {
+        return Err("size_mismatch");
+    }
+    let digest = hash.finalize().into();
+    check.verify(digest)?;
+    Ok(Some(
+        json!({"bytes":size,"sha256":queue::hex_digest(digest),"skipped":true,"reused_bytes":size}),
+    ))
+}
+
+#[derive(Default)]
+pub(super) struct Reservations(std::cell::RefCell<std::collections::HashSet<String>>);
+struct Reservation<'a>(&'a Reservations, String);
+impl Reservations {
+    fn claim(&self, path: &Path) -> Result<Reservation<'_>> {
+        #[cfg(target_os = "linux")]
+        let name = path.to_string_lossy().into_owned();
+        // Windows and the default macOS volume are case insensitive.
+        #[cfg(not(target_os = "linux"))]
+        let name = path.to_string_lossy().to_lowercase();
+        if !self.0.borrow_mut().insert(name.clone()) {
+            return Err("download_busy");
+        }
+        Ok(Reservation(self, name))
+    }
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.0.borrow_mut().remove(&self.1);
+    }
+}
+
+// One logical download can reopen its checkpoint several times. Never count
+// bytes fetched earlier in this job as bytes saved by a previous run.
+#[derive(Default)]
+struct Accounting {
+    retries: std::cell::Cell<u32>,
+    fetched: std::cell::Cell<u64>,
+    reported: std::cell::Cell<u64>,
+}
+
+impl Accounting {
+    fn end_attempt(&self, fetched: u64, retries: u32) {
+        self.fetched.set(self.fetched.get().saturating_add(fetched));
+        self.retries.set(self.retries.get().saturating_add(retries));
+    }
+    fn reused(&self, size: u64) -> u64 {
+        size.saturating_sub(self.fetched.get())
+    }
+}
+
+impl Service<'_> {
+    async fn fetch(
+        &self,
+        id: u64,
+        item: &Item,
+        out: &Arc<Output>,
+        key: &str,
+        accounting: &Accounting,
+    ) -> Result<Value> {
+        let user = &self.user;
+        let pool = user.pool;
+        let identity = format!("tmd-v2:{key}");
+        let part_size =
+            transfer::checkpoint_block(&out.path, &identity, item.size, self.part_size)?;
+        let d = user.resolve(&item.peer).await?;
+        if d.chat.id != item.peer {
+            return Err("wrong_peer");
+        }
+        let source =
+            telegram::Source::from_peer(user.client, pool, d.reference, item.message_id).await?;
+        if source.dialog_id() != Some(canonical(&item.peer)?)
+            || source.identity != item.media_id
+            || source.size != item.size
+        {
+            return Err("media_changed");
+        }
+        let input = self.backend.open(id, &source).await?;
+        let workers = input.workers(part_size);
+        let verification = check(&out.path, key)?;
+        let target = transfer::Target {
+            path: &out.path,
+            directory: Some(out.clone()),
+            check: Some(Box::new(move |digest| verification.verify(digest))),
+        };
+        let mut last = None;
+        let prior = accounting.retries.get();
+        let disk = transfer::download_to(
+            target,
+            &identity,
+            item.size,
+            workers,
+            part_size,
+            |offset, len| input.read(offset, len),
+            |bytes, total| {
+                if bytes >= accounting.reported.get() && (bytes == total
+                    || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(400)))
+                {
+                    accounting.reported.set(bytes);
+                    last = Some(Instant::now());
+                    self.out.progress(
+                        id,
+                        json!({"bytes":bytes,"total":total,"part_retries":prior.saturating_add(input.retries())}),
+                    );
+                }
+            },
+        )
+        .await;
+        accounting.end_attempt(input.fetched(), input.retries());
+        let disk = disk?;
+        if disk.cleanup_pending {
+            self.cleanup_pending.set(self.cleanup_pending.get() + 1);
+        }
+        let digest = queue::hex_digest(disk.verified_sha256.ok_or("missing_verification")?);
+        Ok(
+            json!({"bytes":item.size,"sha256":digest,"skipped":false,"reused_bytes":accounting.reused(item.size),"cleanup_pending":disk.cleanup_pending,"part_retries":accounting.retries.get(),"part_size":part_size,"verify_ms":disk.verification.as_millis() as u64}),
+        )
+    }
+
+    pub async fn download(
+        &self,
+        id: u64,
+        item: Item,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<Value> {
+        item.validate()?;
+        let out = Arc::new(self.root.output(&item.path, true)?);
+        let _reservation = self.paths.claim(out.stable())?;
+        let key = item.key(self.user.id, out.stable())?;
+        let (cancel, verify_stop) = watch::channel(false);
+        let work = async {
+            let locked = out.clone();
+            let verify = check(&out.path, &key)?;
+            let size = item.size;
+            if let Some(done) = tokio::task::spawn_blocking(move || {
+                complete(&locked.path, &verify, size, verify_stop)
+            })
+            .await
+            .map_err(|_| "read_result")??
+            {
+                return Ok(done);
+            }
+            let accounting = Accounting::default();
+            self.budget
+                .run(
+                    self.user.pool,
+                    async |_| self.fetch(id, &item, &out, &key, &accounting).await,
+                    |reason, seconds| {
+                        self.out
+                            .progress(id, json!({"retry":reason,"seconds":seconds}))
+                    },
+                )
+                .await
+        };
+        let result = tokio::select! {
+            biased;
+            result=work=>result,
+            _=&mut stop=>Err("cancelled"),
+        };
+        if result.is_err() {
+            cancel.send_replace(true);
+            cancel.closed().await;
+            transfer::drain_output(&out.path).await;
+        }
+        if let Some(cache) = self.cache {
+            let _ = cache.save_salts(self.user.pool.salts());
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod restart;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restarted_jobs_count_only_bytes_reused_from_before_the_job() {
+        let stats = Accounting::default();
+        stats.end_attempt(128, 2);
+        stats.end_attempt(256, 1);
+        assert_eq!(stats.reused(512), 128);
+        assert_eq!(stats.retries.get(), 3);
+        stats.end_attempt(256, 0);
+        assert_eq!(stats.reused(512), 0);
+    }
+    #[test]
+    fn reservations_use_platform_path_rules() {
+        let paths = Reservations::default();
+        let one = paths.claim(Path::new("A.bin")).unwrap();
+        assert!(paths.claim(Path::new("A.bin")).is_err());
+        assert_eq!(
+            paths.claim(Path::new("a.bin")).is_ok(),
+            cfg!(target_os = "linux")
+        );
+        drop(one);
+        assert!(paths.claim(Path::new("A.bin")).is_ok());
+    }
+    #[test]
+    fn checkpoints_and_receipts_are_account_and_media_scoped() {
+        let p = Path::new("C:/data/file.jpg");
+        let mut i = Item {
+            peer: "-1000000000008".into(),
+            message_id: 2,
+            media_id: "photo:7".into(),
+            size: 1,
+            path: "file.jpg".into(),
+        };
+        let k = i.key(1, p).unwrap();
+        #[cfg(windows)]
+        assert_eq!(i.key(1, Path::new("c:/data/FILE.JPG")).unwrap(), k);
+        assert_ne!(i.key(2, p).unwrap(), k);
+        i.peer = "99".into();
+        assert_ne!(i.key(1, p).unwrap(), k);
+        i.peer = "-1000000000008".into();
+        i.media_id = "document:7".into();
+        assert_ne!(i.key(1, p).unwrap(), k);
+        i.media_id = "photo:0".into();
+        assert!(i.key(1, p).is_err());
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "desktop-download"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[dependencies]
+aes = "0.9"
+base64 = "0.22"
+ctr = "0.10"
+critical-section = { version = "1", features = ["std"] }
+futures-util = "0.3"
+flate2 = "1.1"
+num-bigint = "0.5"
+getrandom = "0.4"
+grammers-crypto = { path = "../../third_party/grammers/grammers-crypto" }
+grammers-mtproto = { path = "../../third_party/grammers/grammers-mtproto" }
+grammers-mtsender = { path = "../../third_party/grammers/grammers-mtsender", features = ["proxy"] }
+grammers-tl-types = { path = "../../third_party/grammers/grammers-tl-types", features = ["tl-mtproto"] }
+sha1 = "0.11"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "io-util", "net"] }
+
+[dev-dependencies]
+hex = "0.4"
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.dev]
+debug = 0

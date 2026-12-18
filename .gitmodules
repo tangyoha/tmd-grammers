@@ -1,0 +1,3 @@
+[submodule "grammers"]
+	path = third_party/grammers
+	url = ../grammers-tmd

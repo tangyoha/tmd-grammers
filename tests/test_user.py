@@ -1,0 +1,385 @@
+"""v2 subprocess coverage uses no Telegram session or network."""
+import asyncio
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from tmd_grammers import DownloadCancelled, UserClient, UserError, SendUnknown
+from tmd_grammers.protocol import decimal
+
+
+class UserPipeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.worker = Path(__file__).with_name("user_pipe.py")
+        self.log = self.root / "synthetic.log"
+        self.job = (-1000123456789, 41, "document:74", 4, self.root / "test.bin")
+
+    def client(self, mode, **options):
+        client = UserClient(self.root, api_id=8, user_id=41, **options)
+        client._command = (sys.executable, str(self.worker), mode, str(self.root))
+        self.addAsyncCleanup(client.close)
+        return client
+
+    def test_no_direct_proxy_or_unsafe_identifiers(self):
+        for proxy in [
+            "direct",
+            "http://127.0.0.1:1",
+            "socks5://other:123",
+            "socks5://127.0.0.1:0",
+        ]:
+            with self.assertRaises(ValueError):
+                UserClient(self.root, proxy=proxy)
+        for bad in ["0", "01", "+1", 3, str(2**63), "-0", "1\n"]:
+            with self.assertRaises(UserError):
+                decimal(bad)
+        with self.assertRaises(ValueError):
+            UserClient(self.root).item(*self.job[:-1], self.root.parent / "bad")
+
+    def test_scheduler_defaults_and_hard_limits(self):
+        for schedule, links in [("priority", 8), ("single", 8)]:
+            client = UserClient(self.root, schedule=schedule)
+            self.assertEqual(
+                client._command[-4:],
+                ("--schedule", schedule, "--connections", str(links)),
+            )
+            for bad in (True, 0, links + 1, "2"):
+                with self.assertRaisesRegex(ValueError, "invalid_connections"):
+                    UserClient(self.root, schedule=schedule, connections=bad)
+        for bad in (None, "parallel", "", False, "legacy"):
+            with self.assertRaisesRegex(ValueError, "invalid_schedule"):
+                UserClient(self.root, schedule=bad)
+        client = UserClient(self.root, connections=2)
+        self.assertEqual((client.schedule, client.connections), ("priority", 2))
+
+    async def test_priority_slots_order_duplicate_and_queued_cancel(self):
+        client = self.client("multi")
+        await client.start()
+        jobs = []
+        events = []
+        stop = asyncio.Event()
+        try:
+            # Same name, different case on Windows, must not block b, c, d.
+            for i, name in enumerate(
+                ["a", "A" if sys.platform == "win32" else "a", "b", "c", "d", "e", "f"]
+            ):
+                events.append(asyncio.Event())
+                jobs.append(
+                    asyncio.create_task(
+                        client.download(
+                            *self.job[:-1],
+                            self.root / name,
+                            progress=lambda *_, n=i: events[n].set(),
+                            cancelled=stop.is_set if i == 5 else None,
+                        )
+                    )
+                )
+
+            async def started(*indices):
+                await asyncio.wait_for(
+                    asyncio.gather(*(events[i].wait() for i in indices)), 5
+                )
+
+            await started(0, 2, 3, 4)
+            self.assertEqual((await client.status())["paths"], list("abcd"))
+            stop.set()
+            with self.assertRaises(DownloadCancelled):
+                await asyncio.wait_for(jobs[5], 2)
+            jobs[2].cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await jobs[2]
+            await started(6)
+            self.assertEqual((await client.status())["paths"], list("acdf"))
+            jobs[0].cancel()
+            await asyncio.gather(jobs[0], return_exceptions=True)
+            await started(1)
+            self.assertEqual(len((await client.status())["downloads"]), 4)
+            self.assertEqual(self.log.read_text().count("start"), 1)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+        self.assertFalse(client._waiting or client._outputs)
+        self.assertEqual((await client.status())["paths"], [])
+
+    async def test_single_close_wake_waiting_downloads(self):
+        for schedule in ("single",):
+            client = self.client("multi", schedule=schedule)
+            started = asyncio.Event()
+            first = asyncio.create_task(
+                client.download(*self.job, progress=lambda *_: started.set())
+            )
+            await asyncio.wait_for(started.wait(), 5)
+            other = asyncio.create_task(
+                client.download(*self.job[:-1], self.root / "b")
+            )
+            await asyncio.sleep(0)
+            self.assertEqual((await client.status())["paths"], ["test.bin"])
+            await client.close()
+            results = await asyncio.wait_for(
+                asyncio.gather(first, other, return_exceptions=True), 3
+            )
+            self.assertTrue(
+                all(isinstance(e, DownloadCancelled) for e in results), results
+            )
+            self.assertFalse(client._waiting or client._outputs)
+
+    async def test_cancel_during_drain_keeps_sibling_and_waits_for_terminal(self):
+        client = self.client("multi")
+        with self.assertRaisesRegex(UserError, "worker_unavailable"):
+            await client.status(restart=False)
+        self.assertFalse(self.log.exists())
+        await client.start()
+        first = asyncio.Event()
+        sibling = asyncio.create_task(
+            client.download(*self.job, progress=lambda *_: first.set())
+        )
+        await asyncio.wait_for(first.wait(), 5)
+        c = client._connection
+        drain = c.proc.stdin.drain
+        entered, release, cancelling, terminal = (asyncio.Event() for _ in range(4))
+        calls = 0
+
+        async def hold():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await release.wait()
+            elif calls == 2:
+                cancelling.set()
+                await terminal.wait()
+            return await drain()
+
+        c.proc.stdin.drain = hold
+        second = asyncio.create_task(
+            client.download(*self.job[:-1], self.root / "other")
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 4)
+            second.cancel()
+            await asyncio.sleep(0)
+            second.cancel()
+            release.set()
+            await asyncio.wait_for(cancelling.wait(), 4)
+            second.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+            self.assertEqual(len(client._outputs), 2)
+            terminal.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(second, 4)
+            self.assertEqual(
+                (await client.status(restart=False))["paths"], ["test.bin"]
+            )
+            self.assertFalse(sibling.done())
+            self.assertEqual(self.log.read_text().count("start"), 1)
+        finally:
+            release.set()
+            terminal.set()
+            c.proc.stdin.drain = drain
+            second.cancel()
+            sibling.cancel()
+            await asyncio.gather(second, sibling, return_exceptions=True)
+
+    async def test_handshake_and_shutdown(self):
+        client = self.client("normal")
+        async with client:
+            self.assertEqual(client.identity["id"], "41")
+            self.assertEqual((await client.start())["id"], "41")
+            self.assertTrue(client.pid)
+            self.assertTrue(await client.ping())
+        self.assertIsNone(client.pid)
+        self.assertEqual(
+            self.log.read_text().splitlines(), ["start", "ping", "shutdown"]
+        )
+        with self.assertRaisesRegex(UserError, "closed"):
+            await client.start()
+
+    async def test_startup_retries_only_safe_transport_failures(self):
+        client = self.client("network")
+        self.assertEqual((await client.start())["id"], "41")
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "start"])
+
+    async def test_preflight_and_protocol_errors_are_terminal(self):
+        cases = [
+            ("missing", "missing_session"),
+            ("read_cooldown", "read_cooldown"),
+            ("write_cooldown", "write_cooldown"),
+            ("invalid_cooldown", "invalid_cooldown"),
+            ("unsupported_proxy", "unsupported_proxy"),
+            ("old", "missing_capability"),
+            ("stale", "protocol"),
+            ("oversize", "protocol"),
+        ]
+        for mode, code in cases:
+            client = self.client(mode)
+            with self.assertRaisesRegex(UserError, code):
+                await client.resolve_chat("me")
+            with self.assertRaisesRegex(UserError, code):
+                await client.resolve_chat("me")
+            await client.close()
+            self.assertIsNone(client.pid)
+        self.assertEqual(self.log.read_text().count("start"), len(cases))
+
+    async def test_interrupted_open_reaps_unresponsive_child(self):
+        client = self.client("silent")
+        task = asyncio.create_task(client.start())
+        for _ in range(150):
+            await asyncio.sleep(0.02)
+            if self.log.exists():
+                break
+        self.assertTrue(self.log.exists())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertIsNone(client.pid)
+
+    async def test_reordering_and_bounded_concurrency(self):
+        client = self.client("reorder")
+        results = await asyncio.wait_for(
+            asyncio.gather(*(client.resolve_chat(i) for i in range(1, 51))), 10
+        )
+        self.assertEqual([r["id"] for r in results], [str(i) for i in range(1, 51)])
+        self.assertEqual(self.log.read_text().count("start"), 1)
+
+    async def test_concurrent_queries_share_one_restart(self):
+        client = self.client("restart")
+        results = await asyncio.gather(*(client.resolve_chat("me") for _ in range(4)))
+        self.assertEqual([r["id"] for r in results], ["41"] * 4)
+        self.assertEqual(self.log.read_text().count("start"), 2)
+
+    async def test_restart_with_different_user_is_rejected(self):
+        client = self.client("changed")
+        results = await asyncio.gather(
+            *(client.resolve_chat("me") for _ in range(4)), return_exceptions=True
+        )
+        self.assertEqual([str(r) for r in results], ["account_mismatch"] * 4)
+        self.assertEqual(self.log.read_text().count("start"), 2)
+
+    async def test_batch_split_duplicates_deletion_and_nonadvancing_history(self):
+        client = self.client("stuck")
+        self.assertEqual(
+            await client.messages(11, [3, 1, 2, 3, 9]),
+            [{"id": 3}, {"id": 1}, None, {"id": 3}, {"id": 9}],
+        )
+        with self.assertRaisesRegex(UserError, "history_not_advancing"):
+            async for _ in client.history(11, cursor=3):
+                self.fail("empty history")
+
+    async def test_query_and_stop_while_a_file_is_active(self):
+        client = self.client("cancel")
+        stop = asyncio.Event()
+        started = asyncio.Event()
+        job = asyncio.create_task(
+            client.download(
+                *self.job, progress=lambda *_: started.set(), cancelled=stop.is_set
+            )
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        self.assertIsNotNone((await client.status())["download"])
+        self.assertEqual((await client.resolve_chat("me"))["id"], "41")
+        stop.set()
+        with self.assertRaises(DownloadCancelled):
+            await asyncio.wait_for(job, 3)
+        self.assertIsNone((await client.status())["download"])
+
+    async def test_external_cancel_during_pause_drains_and_stays_cancelled(self):
+        client = self.client("multi")
+        await client.start()
+        started, pause, entered, release = (asyncio.Event() for _ in range(4))
+        original = client._connection._cancel
+
+        async def hold(*args):
+            entered.set()
+            await release.wait()
+            return await original(*args)
+
+        client._connection._cancel = hold
+        job = asyncio.create_task(
+            client.download(
+                *self.job, progress=lambda *_: started.set(), paused=pause.is_set
+            )
+        )
+        await asyncio.wait_for(started.wait(), 4)
+        pause.set()
+        await asyncio.wait_for(entered.wait(), 4)
+        job.cancel()
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(job, 3)
+        self.assertEqual((await client.status())["paths"], [])
+        self.assertFalse(client._waiting or client._outputs)
+
+    async def test_pause_waits_for_terminal_then_reuses_the_process(self):
+        client = self.client("pause")
+        pause = asyncio.Event()
+        started = asyncio.Event()
+        job = asyncio.create_task(
+            client.download(
+                *self.job, progress=lambda *_: started.set(), paused=pause.is_set
+            )
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        pause.set()
+        for _ in range(100):
+            if (await client.status())["download"] is None:
+                break
+            await asyncio.sleep(0.02)
+        self.assertIsNone((await client.status())["download"])
+        self.assertFalse(job.done())
+        pause.clear()
+        result = await asyncio.wait_for(job, 4)
+        self.assertEqual(result.reused_bytes, 2)
+        self.assertEqual(result.path.read_bytes(), b"safe")
+        self.assertEqual(self.log.read_text().count("start"), 1)
+
+    async def test_no_automatic_replay_of_a_write(self):
+        client = self.client("uncertain")
+        with self.assertRaises(SendUnknown):
+            await client._call({"op": "send", "args": {}}, write=True)
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "send"])
+
+    async def test_close_interrupts_incomplete_handshake(self):
+        client = self.client("silent")
+        task = asyncio.create_task(client.start())
+        for _ in range(150):
+            await asyncio.sleep(0.02)
+            if self.log.exists():
+                break
+        self.assertTrue(self.log.exists())
+        await asyncio.wait_for(client.close(), 5)
+        self.assertIsNone(client.pid)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_control_burst_never_starves_cancel(self):
+        client = self.client("burst")
+        stop = asyncio.Event()
+        started = asyncio.Event()
+        job = asyncio.create_task(
+            client.download(
+                *self.job, progress=lambda *_: started.set(), cancelled=stop.is_set
+            )
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        requests = [asyncio.create_task(client.status()) for _ in range(75)]
+        try:
+            async with asyncio.timeout(6):
+                while not (self.root / "full").exists():
+                    await asyncio.sleep(0.01)
+            stop.set()
+            with self.assertRaises(DownloadCancelled):
+                await asyncio.wait_for(job, 3)
+            replies = await asyncio.wait_for(asyncio.gather(*requests), 20)
+            self.assertEqual(replies, [{"download": None}] * 75)
+            events = self.log.read_text().splitlines()
+            self.assertEqual(events.count("start"), 1)
+            self.assertEqual(events[:7], ["start", "download", *(["status"] * 4), "cancel"])
+        finally:
+            for task in [job, *requests]:
+                task.cancel()
+            await asyncio.gather(job, *requests, return_exceptions=True)

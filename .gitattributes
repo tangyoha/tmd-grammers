@@ -1,0 +1,5 @@
+*.rs text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+.gitmodules text eol=lf

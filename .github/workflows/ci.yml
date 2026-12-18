@@ -1,0 +1,94 @@
+name: Engine CI
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: engine-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {runner: macos-15, target: aarch64-apple-darwin}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      TMD_TARGET: ${{ matrix.target }}
+      RUST_TEST_THREADS: '2'
+      RUSTUP_TOOLCHAIN: 1.96.0
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Prepare build tools
+        shell: bash
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt --no-self-update
+          python -m pip install -r ci/build-requirements.txt
+      - name: Check the pinned fork offline
+        if: matrix.runner == 'ubuntu-24.04'
+        run: python tools/ci.py fork
+      - name: Check Rust and the dedicated download crate
+        run: python tools/ci.py rust
+      - name: Build a wheel and verify its worker and platform
+        run: python tools/ci.py build
+      - name: Install and test the wheel on CPython 3.11 to 3.15
+        run: python tools/ci.py installed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+  assemble:
+    needs: wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: engine-*
+          merge-multiple: true
+          path: dist
+      - name: Assemble archives and validate all five wheel descriptions
+        run: |
+          python tools/ci.py assemble
+          python -m pip install twine==7.0.0
+          python -m twine check --strict dist/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tmd-wheels
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: ${{ github.ref_type == 'tag' && 7 || 1 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tmd-native
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: ${{ github.ref_type == 'tag' && 7 || 1 }}

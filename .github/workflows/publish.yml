@@ -1,0 +1,101 @@
+name: Publish reviewed engine
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Enter the existing protected version tag to authorize publication
+        required: true
+        type: string
+      reviewed_commit:
+        description: Full commit SHA approved for this release
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: publish-engine
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'tangyoha/tmd-grammers' &&
+      github.ref_type == 'tag' && github.ref_protected &&
+      inputs.confirm == github.ref_name
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Confirm the version and membership in the reviewed branch
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+          REVIEWED: ${{ inputs.reviewed_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$REVIEWED" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$REVIEWED"
+          test "$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$REVIEWED"
+          git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"
+          git merge-base --is-ancestor "$REVIEWED" "refs/remotes/origin/$BRANCH"
+          python tools/ci.py check-tag --tag "$GITHUB_REF_NAME"
+  tested:
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+  pypi:
+    needs: tested
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tmd-wheels
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tmd-native
+          path: verified
+      - name: Match every wheel to the tested checksums before uploading
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          files=(dist/*)
+          wheels=(dist/*.whl)
+          test "${#files[@]}" -eq 5
+          test "${#wheels[@]}" -eq 5
+          cp "${wheels[@]}" verified/
+          cd verified
+          sha256sum --check --strict SHA256SUMS
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+  release:
+    needs: pypi
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tmd-wheels
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tmd-native
+          path: dist
+      - name: Publish only the verified assets
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.whl *.zip SHA256SUMS
