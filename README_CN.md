@@ -22,7 +22,7 @@
 
 **tmd-grammers** 让 Python 应用通过异步接口操作 Telegram 用户账号。一个 wheel 包含 Python SDK 和 Rust 引擎。引擎作为子进程常驻，多次请求共用一对标准输入输出管道，无需监听本地端口。
 
-**想按频道和消息号下载，或通过 Bot 发命令？** 请从 [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) 开始。主程序 3.0.0 候选版使用 `tmd-grammers 0.6.1`。以下说明适用于单独安装引擎或将它接入自己的程序。
+**想按频道和消息号下载，或通过 Bot 发命令？** 请从 [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) 开始。主程序 3.0.0 候选版使用 `tmd-grammers 0.7.0`。以下说明适用于单独安装引擎或将它接入自己的程序。
 
 | 组件 | 负责的功能 |
 | --- | --- |
@@ -47,25 +47,25 @@
 3. 激活虚拟环境，运行以下命令。
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.6.1
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.0
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-确认 PyPI 已有 `0.6.1` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
+确认 PyPI 已有 `0.7.0` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
 
 ## 配置
 
 ### 首次登录
 
-在下载器的 `config.yaml` 中设置 `telegram_backend: rust_ipc`，移除旧的 `download_engine`。代理使用本机 SOCKS5 或混合端口。请将示例中的 `7897` 换成本机实际端口。
+使用下载器时，可启用管理网页，在浏览器中选择扫码或手机号登录。首次登录需要 Telegram 应用的 API ID 和 API Hash。两种方式都支持两步验证。授权完成后，网页、配置任务与 Bot 共享同一个 Rust 用户会话。
 
-首次登录需要交互式终端。请在终端中启动下载器，或在同一终端单独运行以下命令。
+在交互式终端中也可以单独用手机号登录。以下例子使用本地 SOCKS5 端口。直连时省略 `--proxy-port 7897`。
 
 ```console
 python -m tmd_grammers.login --proxy-port 7897
 ```
 
-如需读取现有配置中的 `api_id`、`api_hash` 和可选的 `telegram_user_id`，先安装 `ruamel.yaml`，再给命令加上 `--config config.yaml`。省略该参数时，按终端提示输入。请勿把凭证提交到代码仓库。
+安装 `ruamel.yaml` 后，可用 `python -m tmd_grammers.login --config config.yaml` 读取 `api_id`、`api_hash`、可选的 `telegram_user_id` 和 `proxy`。SDK 使用 `LoginPipe` 与独立的 `--login` 进程通信。应用凭证、代理口令、验证码和两步验证密码通过标准输入传递。请勿记录协议帧或提交授权文件。
 
 已有凭证时直接启动下载器。登录命令会拒绝覆盖已有凭证。每个配置目录同时只允许一个用户主连接。Bot 使用独立身份，用户授权不要复制给 Pyrogram。
 
@@ -79,7 +79,7 @@ python -m tmd_grammers.login --proxy-port 7897
 - Linux 和 macOS 可用绝对路径 `TMD_PROFILE_DIR`、`TMD_KEY_FILE` 分开指定配置目录和密钥文件。目录权限设为 `0700`，文件设为 `0600`。密文和密钥应分开备份。若密钥丢失，需恢复原密钥才能启动。
 - 跨系统或更换 Windows 用户时请独立登录。不要复制同一份授权并发登录。
 - 首次绑定后保留下载器的 `sessions/user-v2.db`。它记录账号和应用绑定关系、发送回执及监听进度。
-- 首次登录和 Bot 模式需要显式指定本机代理端口。Linux 和 macOS 请一直保留代理配置。
+- `proxy` 支持 `scheme`、`hostname`、`port` 与可选的 `username`、`password`。SOCKS5 和 HTTP CONNECT 支持用户名和密码。SOCKS4 仅支持用户 ID。`None` 表示直连。
 
 ## 使用方法
 

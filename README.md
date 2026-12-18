@@ -22,7 +22,7 @@
 
 **tmd-grammers** gives Python applications an asynchronous interface to a Telegram user account. One wheel contains the Python SDK and a Rust worker. The worker stays running across requests and communicates with Python over private stdin and stdout pipes. It opens no local listening port.
 
-**Want to download files from a chat or a Bot command?** Start with [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader). Its 3.0.0 release candidate uses `tmd-grammers 0.6.1`. The instructions below are for installing or embedding the engine.
+**Want to download files from a chat or a Bot command?** Start with [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader). Its 3.0.0 release candidate uses `tmd-grammers 0.7.0`. The instructions below are for installing or embedding the engine.
 
 | Component | Responsibilities |
 | --- | --- |
@@ -47,25 +47,25 @@ Use CPython **3.11–3.15** in a virtual environment. Choose the wheel for your 
 3. Activate your virtual environment and run the following commands.
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.6.1
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.0
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-Once `0.6.1` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
+Once `0.7.0` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
 
 ## Configuration
 
 ### Sign in once
 
-In the downloader's `config.yaml`, set `telegram_backend: rust_ipc` and remove the old `download_engine` key. Use a local SOCKS5 or mixed proxy port. Replace `7897` in the examples with your own port.
+When using the downloader, enable its Web UI to sign in with a QR code or phone number. Both methods use your Telegram application ID and hash and support a two-step password. The Web UI, channel rules and Bot commands share one authorized Rust user session.
 
-First login requires an interactive terminal. In that terminal, start the downloader or run the login helper directly.
+For phone sign-in in an interactive terminal, the following example uses a local SOCKS5 port. Omit `--proxy-port 7897` for a direct connection.
 
 ```console
 python -m tmd_grammers.login --proxy-port 7897
 ```
 
-To read `api_id`, `api_hash` and the optional `telegram_user_id` from an existing configuration, install `ruamel.yaml` and append `--config config.yaml`. Otherwise the helper prompts for the credentials. Keep them out of source control.
+With `ruamel.yaml` installed, `python -m tmd_grammers.login --config config.yaml` reads `api_id`, `api_hash` and optional `telegram_user_id` and `proxy`. The SDK uses `LoginPipe` with a separate `--login` worker. API credentials, proxy passwords, codes and two-step passwords travel over stdin. Keep protocol frames out of logs and credentials out of source control.
 
 If the profile already has credentials, start the downloader directly. The login helper refuses to overwrite them. One main user connection can own a profile at a time. The Bot has its own identity. Keep the user session separate from Pyrogram.
 
@@ -79,7 +79,7 @@ If the profile already has credentials, start the downloader directly. The login
 - On Linux and macOS, use absolute paths in `TMD_PROFILE_DIR` and `TMD_KEY_FILE` to store the key separately. Keep directories private (`0700`) and files owner-only (`0600`). Back up the vault and key separately. If the key is missing, restore the original before starting.
 - Sign in separately when changing operating systems or Windows users. Never run two clients on copies of the same authorization.
 - Keep the downloader's `sessions/user-v2.db` after first use. It tracks account and application bindings, send receipts and update progress.
-- First login and Bot mode require an explicit local proxy port. Keep the proxy configured on Linux and macOS.
+- A `proxy` mapping accepts `scheme`, `hostname`, `port` and optional `username` and `password`. SOCKS5 and HTTP CONNECT support password authentication. SOCKS4 accepts only a user ID. Use `None` for direct access.
 
 ## Usage
 
