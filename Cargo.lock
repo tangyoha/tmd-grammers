@@ -602,6 +602,7 @@ name = "grammers-client"
 version = "0.12.0"
 dependencies = [
  "futures-util",
+ "getrandom 0.4.4",
  "grammers-crypto",
  "grammers-mtsender",
  "grammers-session",
@@ -648,6 +649,7 @@ dependencies = [
 name = "grammers-mtsender"
 version = "0.12.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "grammers-mtproto",
  "grammers-session",
@@ -655,6 +657,7 @@ dependencies = [
  "hickory-resolver",
  "locate-locale",
  "os_info",
+ "percent-encoding",
  "tokio",
  "tokio-socks",
  "tracing",
@@ -1977,8 +1980,9 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tdl-rust"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
+ "base64 0.22.1",
  "critical-section",
  "desktop-download",
  "futures-util",
@@ -1988,6 +1992,7 @@ dependencies = [
  "grammers-session",
  "libc",
  "md5",
+ "percent-encoding",
  "ring",
  "serde",
  "serde_json",

@@ -48,7 +48,7 @@ async fn check(dir: PathBuf) -> Result<Value> {
             .ok_or("invalid_dc")?
             .clone(),
     };
-    let setup = wire::handshake(&account, &dir).await?;
+    let setup = wire::handshake(&account, &dir, &mut Some("offline".to_owned())).await?;
     if setup.root.output("../escape.bin", false).is_ok() {
         return Err("unsafe_root");
     }

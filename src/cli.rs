@@ -36,11 +36,15 @@ fn number(arg: Option<&OsString>) -> Option<usize> {
 pub(crate) enum ProxyMode {
     Auto,
     Saved,
+    Ipc,
     Local(u16),
 }
 
 impl ProxyMode {
     fn parse(value: &str) -> Result<Self> {
+        if value == "ipc" {
+            return Ok(Self::Ipc);
+        }
         if value == "saved" {
             return Ok(Self::Saved);
         }
@@ -56,7 +60,8 @@ impl ProxyMode {
 
     fn resolve(self, dir: &Path) -> Result<Option<String>> {
         match self {
-            Self::Auto | Self::Saved => Ok(Some(saved_proxy(dir)?.ok_or("missing_proxy")?)),
+            Self::Ipc | Self::Auto => Ok(None),
+            Self::Saved => Ok(Some(saved_proxy(dir)?.ok_or("missing_proxy")?)),
             Self::Local(port) => Ok(Some(format!("socks5://127.0.0.1:{port}"))),
         }
     }
@@ -238,11 +243,8 @@ pub(crate) fn lock_profile(path: &Path) -> Result<File> {
     lock.try_lock().map_err(|_| "profile_in_use")?;
     Ok(lock)
 }
-pub(super) fn new_profile(proxy: &str) -> Result<(PathBuf, String, File)> {
+pub(super) fn new_profile() -> Result<(PathBuf, File)> {
     let dir = profile_dir()?;
-    let proxy = ProxyMode::parse(proxy)?
-        .resolve(&dir)?
-        .ok_or("missing_proxy")?;
     #[cfg(unix)]
     dpapi::private_dir(&dir, true)?;
     #[cfg(windows)]
@@ -258,7 +260,7 @@ pub(super) fn new_profile(proxy: &str) -> Result<(PathBuf, String, File)> {
     }
     #[cfg(unix)]
     dpapi::initialize(&dir, true)?;
-    Ok((path, proxy, lock))
+    Ok((path, lock))
 }
 
 pub fn parse(args: Vec<OsString>) -> Result<Option<(Request, File)>> {

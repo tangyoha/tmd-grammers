@@ -77,8 +77,7 @@ impl desktop::Guard for AccountGuard {
 
 impl FilePool {
     pub fn desktop_engine(&self, workers: usize, rate: Option<usize>) -> Result<desktop::Engine> {
-        let proxy = self.proxy.clone().ok_or("missing_proxy")?;
-        let mut config = desktop::Config::new(self.api_id, Some(proxy));
+        let mut config = desktop::Config::new(self.api_id, self.proxy.clone());
         config.max_sessions = self.max_links;
         config.max_requests = workers;
         config.rate = rate;
@@ -290,13 +289,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_rejects_proxy_omission_and_never_imports_a_stale_home_key() {
+    async fn desktop_supports_explicit_direct_and_never_imports_a_stale_home_key() {
         let pool = pool();
         let dc = pool.session.home_dc_id().unwrap();
-        assert!(matches!(
-            pool.desktop_engine(128, None),
-            Err("missing_proxy")
-        ));
+        assert!(pool.desktop_engine(128, None).is_ok());
         let access = pool.desktop_access(dc, None).await.unwrap();
         assert!(access.home && access.key == [3; 256]);
         assert!(matches!(

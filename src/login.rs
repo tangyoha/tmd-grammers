@@ -1,22 +1,94 @@
-//! Explicit first login. Never replace an existing authorization or accept secrets on argv.
+//! First authorization only. NDJSON is read from a bounded, cancellable
+//! channel. No phone number, proxy secret or challenge is put on argv.
+mod flow;
+mod telegram;
+
 use super::{
     Account, Client, ConnectionParams, MemorySession, Result, SenderPool, SessionData, classify,
     dpapi,
 };
-use grammers_client::SignInError;
 use grammers_session::Session;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, io::Write, path::Path, sync::Arc};
-use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
+use std::{
+    fs,
+    io::{self, BufRead, Read, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::timeout};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Login {
     api_id: i32,
     api_hash: String,
+    method: String,
+    #[serde(default)]
     phone: String,
     expected_user_id: Option<i64>,
+    #[serde(default)]
+    proxy: crate::route::Route,
+}
+
+impl Login {
+    fn validate(&self) -> Result<()> {
+        if self.api_id <= 0
+            || self.expected_user_id.is_some_and(|id| id <= 0)
+            || self.api_hash.len() != 32
+            || !self.api_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !match self.method.as_str() {
+                "qr" => self.phone.is_empty(),
+                "phone" => {
+                    (6..=16).contains(&self.phone.len())
+                        && self.phone.starts_with('+')
+                        && !self.phone.starts_with("+0")
+                        && self.phone[1..].bytes().all(|c| c.is_ascii_digit())
+                }
+                _ => false,
+            }
+        {
+            return Err("invalid_login");
+        }
+        Ok(())
+    }
+}
+
+fn emit(event: Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{event}")
+        .and_then(|_| out.flush())
+        .map_err(|_| "output")
+}
+fn frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take(16384)
+        .read_until(b'\n', &mut buf)
+        .map_err(|_| "input")?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if !buf.ends_with(b"\n") {
+        return Err("invalid_frame");
+    }
+    serde_json::from_slice(&buf)
+        .map(Some)
+        .map_err(|_| "invalid_login")
+}
+fn input() -> mpsc::Receiver<Result<Value>> {
+    let (send, recv) = mpsc::channel(1);
+    std::thread::spawn(move || {
+        let mut r = io::stdin().lock();
+        while let Some(v) = frame(&mut r).transpose() {
+            let last = v.is_err();
+            if send.blocking_send(v).is_err() || last {
+                break;
+            }
+        }
+    });
+    recv
 }
 
 fn verify_owner(expected: Option<i64>, actual: i64) -> Result<i64> {
@@ -24,16 +96,6 @@ fn verify_owner(expected: Option<i64>, actual: i64) -> Result<i64> {
         return Err("account_mismatch");
     }
     Ok(actual)
-}
-
-async fn ask<T: DeserializeOwned>(lines: &mut Lines<BufReader<Stdin>>, event: &str) -> Result<T> {
-    println!("{}", json!({"event":event}));
-    let line = lines
-        .next_line()
-        .await
-        .map_err(|_| "input")?
-        .ok_or("cancelled")?;
-    serde_json::from_str(&line).map_err(|_| "invalid_login")
 }
 
 pub(super) fn save_new(path: &Path, account: &Account) -> Result<()> {
@@ -70,82 +132,100 @@ pub(super) fn save_protected(path: &Path, bytes: &[u8]) -> Result<()> {
     result.map_err(|_| "write_session")
 }
 
-pub(super) async fn first(path: &Path, proxy: String) -> Result<Value> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let login: Login = ask(&mut lines, "login").await?;
-    if login.api_id <= 0
-        || login.expected_user_id.is_some_and(|i| i <= 0)
-        || login.api_hash.len() != 32
-        || !login.api_hash.bytes().all(|c| c.is_ascii_hexdigit())
-        || !login.phone.starts_with('+')
-        || !(6..=16).contains(&login.phone.len())
-        || !login.phone[1..].bytes().all(|c| c.is_ascii_digit())
-    {
-        return Err("invalid_login");
+async fn verify(client: &Client, session: &MemorySession, login: &Login) -> Result<Account> {
+    let user = timeout(Duration::from_secs(30), client.get_me())
+        .await
+        .map_err(|_| "login_timeout")?
+        .map_err(classify)?;
+    if user.is_bot() || user.deleted() || !user.is_self() {
+        return Err("identity_mismatch");
     }
+    let user_id = verify_owner(
+        login.expected_user_id,
+        user.id().bare_id().ok_or("invalid_user_id")?,
+    )?;
+    let id = session.home_dc_id().map_err(|_| "invalid_dc")?;
+    let dc = session
+        .dc_option(id)
+        .map_err(|_| "invalid_dc")?
+        .filter(|d| d.auth_key.is_some())
+        .ok_or("missing_key")?;
+    Ok(Account {
+        api_id: login.api_id,
+        user_id,
+        dc,
+    })
+}
+
+pub(super) async fn first(path: &Path) -> Result<Value> {
+    let mut lines = input();
+    emit(json!({"event":"login"}))?;
+    let raw = timeout(Duration::from_secs(180), lines.recv())
+        .await
+        .map_err(|_| "login_timeout")?
+        .ok_or("cancelled")??;
+    let mut login: Login = serde_json::from_value(raw).map_err(|_| "invalid_login")?;
+    login.validate()?;
+    let proxy_url = std::mem::take(&mut login.proxy).resolve(None)?;
     let session = Arc::new(MemorySession::from(SessionData::default()));
     let pool = SenderPool::with_configuration(
         session.clone(),
         login.api_id,
         ConnectionParams {
-            proxy_url: Some(proxy),
+            proxy_url,
             retry_policy: Box::new(grammers_client::sender::NoRetries),
             ..Default::default()
         },
     );
     let client = Client::new(pool.handle);
     let _runner = tokio::spawn(pool.runner.run());
-    let token = client
-        .request_login_code(&login.phone, &login.api_hash)
-        .await
-        .map_err(classify)?;
-    let code: String = ask(&mut lines, "code").await?;
-    let user = match client.sign_in(&token, &code).await {
-        Ok(user) => user,
-        Err(SignInError::PasswordRequired(token)) => {
-            let password: String = ask(&mut lines, "password").await?;
-            client
-                .check_password(token, password)
-                .await
-                .map_err(|_| "login_failed")?
-        }
-        Err(SignInError::Other(e)) => return Err(classify(e)),
-        Err(_) => return Err("login_failed"),
+    let mut api = telegram::Telegram {
+        client: &client,
+        login: &login,
     };
-    // Only this new sign-in exists in this function. On failure do not
-    // leave a new remote authorization without a corresponding local profile.
-    let saved = (|| {
-        if user.is_bot() || user.deleted() || !user.is_self() {
-            return Err("identity_mismatch");
+    let mut updates = pool.updates;
+    let result = timeout(
+        Duration::from_secs(600),
+        flow::drive(
+            &mut api,
+            login.method == "qr",
+            &mut lines,
+            &mut updates,
+            emit,
+        ),
+    )
+    .await
+    .unwrap_or(Err("login_timeout"));
+    // An EOF may race a successful RPC. Only the new in-memory login can
+    // be revoked here. Existing profiles never reach this code.
+    let saved = async {
+        result?;
+        let account = verify(&client, &session, &login).await?;
+        emit(json!({"event":"authorized"}))?;
+        let decision = timeout(Duration::from_secs(10), lines.recv())
+            .await
+            .map_err(|_| "login_timeout")?
+            .ok_or("cancelled")??;
+        if decision != json!({"action":"commit"}) {
+            return Err("cancelled");
         }
-        let user_id = verify_owner(
-            login.expected_user_id,
-            user.id().bare_id().ok_or("invalid_user_id")?,
-        )?;
-        let dc_id = session.home_dc_id().map_err(|_| "invalid_dc")?;
-        let dc = session
-            .dc_option(dc_id)
-            .map_err(|_| "invalid_dc")?
-            .filter(|dc| dc.auth_key.is_some())
-            .ok_or("missing_key")?;
-        save_new(
-            path,
-            &Account {
-                api_id: login.api_id,
-                user_id,
-                dc,
-            },
-        )
-    })();
-    if let Err(code) = saved {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), client.sign_out()).await;
-        return Err(code);
+        save_new(path, &account)
+    }
+    .await;
+    if let Err(reason) = saved {
+        if result.is_ok() || matches!(reason, "cancelled" | "login_timeout" | "output" | "input") {
+            let _ = timeout(Duration::from_secs(5), client.sign_out()).await;
+        }
+        return Err(reason);
     }
     Ok(json!({"ok":true,"event":"saved"}))
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod profile_tests {
     use super::*;
     #[test]
     fn first_login_compares_the_owner_before_writing_the_profile() {

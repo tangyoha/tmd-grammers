@@ -1,6 +1,8 @@
 """One asynchronous IPC v2 user account shared by config jobs and Bot commands."""
+
 import asyncio
 import copy
+import ipaddress
 import os
 import re
 import time
@@ -42,6 +44,50 @@ _FATAL = frozenset(
 )
 
 
+def checked_proxy(proxy):
+    """Validate the structured route before handing it to a subprocess."""
+    if proxy is None:
+        return None
+    if not isinstance(proxy, dict) or set(proxy) - {
+        "scheme",
+        "hostname",
+        "port",
+        "username",
+        "password",
+    }:
+        raise ValueError("invalid_proxy")
+    host, port, scheme = proxy.get("hostname"), proxy.get("port"), proxy.get("scheme")
+    user, password = proxy.get("username"), proxy.get("password")
+    if not isinstance(host, str) or not host or len(host) > 253 or "%" in host:
+        raise ValueError("invalid_proxy")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
+            for part in host.split(".")
+        ):
+            raise ValueError("invalid_proxy") from None
+    for text in (user, password):
+        if text is not None and (
+            not isinstance(text, str)
+            or len(text.encode()) > 255
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
+        ):
+            raise ValueError("invalid_proxy")
+    if (
+        scheme not in ("http", "socks4", "socks5")
+        or type(port) is not int
+        or not 0 < port <= 65535
+        or (password and not user)
+        or (scheme == "socks4" and password)
+        or (scheme == "http" and user and ":" in user)
+        or (scheme == "socks5" and bool(user) != bool(password))
+    ):
+        raise ValueError("invalid_proxy")
+    return {k: v for k, v in proxy.items() if v is not None}
+
+
 def loopback(proxy):
     if proxy == "saved":
         return proxy
@@ -70,7 +116,7 @@ class UserClient:
         self,
         root,
         *,
-        proxy="saved",
+        proxy=None,
         user_id=None,
         api_id=None,
         binding=None,
@@ -79,7 +125,8 @@ class UserClient:
         schedule="priority",
     ):
         self.root = Path(os.path.abspath(root))
-        self.proxy = loopback(proxy)
+        private = not isinstance(proxy, str)
+        self.proxy = checked_proxy(proxy) if private else loopback(proxy)
         if user_id is not None:
             user_id = str(decimal(str(user_id), positive=True))
         if api_id is not None:
@@ -97,7 +144,7 @@ class UserClient:
             str(_EXECUTABLE),
             "--user",
             "--proxy",
-            self.proxy,
+            "ipc" if private else self.proxy,
             "--cache-media-auth",
             "--schedule",
             schedule,
@@ -114,6 +161,8 @@ class UserClient:
             api_id=api_id,
             expected_binding=binding,
         )
+        if private:
+            self._hello["proxy"] = self.proxy
         self._start_timeout = start_timeout
         self._life = asyncio.Lock()
         self._queries = asyncio.Semaphore(4)

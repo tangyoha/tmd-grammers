@@ -1,11 +1,13 @@
 [package]
 name = "tdl-rust"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.90"
 publish = false
 
 [dependencies]
+base64 = "0.22"
+percent-encoding = "2"
 # Supply the host implementation required by the SOCKS5 DNS resolver.
 critical-section = { version = "1", features = ["std"] }
 desktop-download = { path = "crates/desktop-download" }

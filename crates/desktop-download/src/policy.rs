@@ -190,10 +190,11 @@ impl Net {
             || config.rate == Some(0)
             || config.max_sessions == 0
             || config.max_requests == 0
-            || config
-                .proxy
-                .as_deref()
-                .is_some_and(|p| !p.starts_with("socks5://"))
+            || config.proxy.as_deref().is_some_and(|p| {
+                !["socks5://", "socks4://", "http://"]
+                    .iter()
+                    .any(|s| p.starts_with(s))
+            })
         {
             return Err(Error::Route);
         }

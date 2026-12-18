@@ -32,6 +32,8 @@ pub const CAPS: &[&str] = &[
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {
+    #[serde(default)]
+    proxy: crate::route::Route,
     v: u8,
     epoch: String,
     root: PathBuf,
@@ -101,7 +103,11 @@ fn read<T: DeserializeOwned>(reader: &mut impl BufRead, limit: usize) -> Result<
         .map_err(|_| "invalid_frame")
 }
 
-pub(crate) async fn handshake(account: &Account, profile: &Path) -> Result<Setup> {
+pub(crate) async fn handshake(
+    account: &Account,
+    profile: &Path,
+    route: &mut Option<String>,
+) -> Result<Setup> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(read::<Hello>(&mut io::stdin().lock(), 65536));
@@ -112,6 +118,7 @@ pub(crate) async fn handshake(account: &Account, profile: &Path) -> Result<Setup
         .map_err(|_| "input")??
         .ok_or("missing_hello")?;
     h.validate(account.user_id, account.api_id)?;
+    *route = h.proxy.resolve(route.take())?;
     Ok(Setup {
         epoch: h.epoch,
         binding: binding(account.user_id, account.api_id),
@@ -293,6 +300,7 @@ mod tests {
     #[test]
     fn scope_and_version_are_checked_before_the_network() {
         let mut h = Hello {
+            proxy: Default::default(),
             v: 2,
             epoch: "1".repeat(32),
             root: "x".into(),

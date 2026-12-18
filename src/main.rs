@@ -9,6 +9,7 @@ mod dpapi;
 mod ipc;
 mod login;
 mod queue;
+mod route;
 use grammers_client::{Client, SenderPool, sender::ConnectionParams};
 use grammers_session::{SessionData, storages::MemorySession, types::DcOption};
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ struct Account {
     dc: DcOption,
 }
 
-async fn run(req: Request, startup_stage: &mut Option<&'static str>) -> Result<Option<Value>> {
+async fn run(mut req: Request, startup_stage: &mut Option<&'static str>) -> Result<Option<Value>> {
     let path = req.workdir.join(cli::SESSION);
     #[cfg(windows)]
     let protected = fs::read(&path).map_err(|_| "read_session")?;
@@ -47,7 +48,7 @@ async fn run(req: Request, startup_stage: &mut Option<&'static str>) -> Result<O
     if account.dc.auth_key.is_none() || account.api_id <= 0 || account.user_id <= 0 {
         return Err("session_mismatch");
     }
-    let setup = ipc::handshake(&account, &req.workdir).await?;
+    let setup = ipc::handshake(&account, &req.workdir, &mut req.proxy_url).await?;
     serve_account(req, account, Some(setup), startup_stage).await
 }
 
@@ -177,11 +178,11 @@ async fn main() -> std::process::ExitCode {
             )?;
             return Ok(Some(json!({"ok":true,"applied":apply})));
         }
-        if let [mode, proxy] = args.as_slice()
+        if let [mode] = args.as_slice()
             && mode == "--login"
         {
-            let (path, endpoint, _lock) = cli::new_profile(proxy.to_str().ok_or("invalid_proxy")?)?;
-            return login::first(&path, endpoint).await.map(Some);
+            let (path, _lock) = cli::new_profile()?;
+            return login::first(&path).await.map(Some);
         }
 
         let Some((req, _lock)) = cli::parse(args)? else {

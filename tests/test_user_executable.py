@@ -31,6 +31,59 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
+    async def test_ipc_routes_never_put_credentials_on_the_command_line(self):
+        for scheme in ("http", "socks4", "socks5"):
+            proxy = dict(
+                scheme=scheme,
+                hostname="gateway.local",
+                port=8080,
+                username="proxy-user",
+            )
+            if scheme != "socks4":
+                proxy["password"] = "local-only%#"
+            client = UserClient(self.root, proxy=proxy)
+            self.assertEqual(client._hello["proxy"], proxy)
+            self.assertIn("ipc", client._command)
+            self.assertNotIn("proxy-user", str(client._command))
+            self.assertNotIn("local-only", str(client._command))
+        self.assertIsNone(UserClient(self.root)._hello["proxy"])
+        self.assertNotIn("proxy", UserClient(self.root, proxy="saved")._hello)
+        for bad in [
+            dict(scheme="socks4"),
+            dict(port=False),
+            dict(hostname="host@x"),
+            dict(password="\r\n"),
+        ]:
+            with self.assertRaisesRegex(ValueError, "invalid_proxy"):
+                UserClient(self.root, proxy={**proxy, **bad})
+
+    async def test_first_login_exclusivity_and_worker_reaping(self):
+        from tmd_grammers.login import LoginPipe
+        from tmd_grammers.protocol import spawn
+
+        holder = await spawn([str(_EXECUTABLE), "--login"])
+        try:
+            self.assertEqual(
+                json.loads(await holder.stdout.readline()), {"event": "login"}
+            )
+            with self.assertRaisesRegex(DownloadError, "profile_in_use"):
+                await LoginPipe().open(api_id=12, api_hash="a" * 32, method="qr")
+        finally:
+            holder.stdin.close()
+            await holder.wait()
+        for _ in range(2):
+            pipe = LoginPipe()
+            try:
+                await pipe.open(
+                    api_id=12, api_hash="a" * 32, method="phone", phone="bad"
+                )
+                with self.assertRaisesRegex(DownloadError, "invalid_login"):
+                    await pipe.receive()
+            finally:
+                await pipe.close()
+            self.assertIsNone(pipe.process)
+        self.assertFalse((self.profile / "grammers.dpapi").exists())
+
     async def rejected(self, error):
         client = UserClient(self.root / "out", proxy="socks5://127.0.0.1:1")
         try:
