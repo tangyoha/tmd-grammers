@@ -1,5 +1,7 @@
 # SPEC-008 · 0.6.0 跨平台引擎与 3.0.0 主程序发布候选
 
+> 本文保留最初的发布设计。发布触发、标签权限与环境审批规则已由 [维护手册](maintenance.zh-CN.md#发布隔离) 更新。
+
 2026-12-17 · 实施前评审。基线为 tmd-grammers c8ebaf8，grammers-tmd 0230955，telegram_media_downloader 5c8551c。独立分支保留 0.5.0 和旧 Bot，旧配置、授权和下载目录原地不动。
 
 ## 目标与边界

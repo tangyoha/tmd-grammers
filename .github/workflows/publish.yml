@@ -1,29 +1,23 @@
-name: Publish reviewed engine
+name: Publish engine from a version tag
 on:
-  workflow_dispatch:
-    inputs:
-      confirm:
-        description: Enter the existing protected version tag to authorize publication
-        required: true
-        type: string
-      reviewed_commit:
-        description: Full commit SHA approved for this release
-        required: true
-        type: string
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
 permissions:
   contents: read
 concurrency:
-  group: publish-engine
+  group: publish-engine-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   verify:
     if: >-
       github.repository == 'tangyoha/tmd-grammers' &&
-      github.ref_type == 'tag' && github.ref_protected &&
-      inputs.confirm == github.ref_name
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.gate.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,18 +26,30 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Confirm the version and membership in the reviewed branch
+      - name: Check the new protected tag against the source and version
+        id: gate
         env:
-          BRANCH: ${{ github.event.repository.default_branch }}
-          REVIEWED: ${{ inputs.reviewed_commit }}
+          VALID_PUSH: ${{ github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced }}
+          SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
         run: |
           set -euo pipefail
-          [[ "$REVIEWED" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$REVIEWED"
-          test "$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$REVIEWED"
-          git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"
-          git merge-base --is-ancestor "$REVIEWED" "refs/remotes/origin/$BRANCH"
+          export LC_ALL=C
+          test "$VALID_PUSH" = true
+          test "$SOURCE_BRANCH" = "dev"
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          n='(0|[1-9][0-9]*)'
+          version="v$n[.]$n[.]$n"
+          [[ "$GITHUB_REF_NAME" =~ ^${version}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          commit=$(git rev-parse --verify "$GITHUB_SHA^{commit}")
+          test "$(git rev-parse HEAD)" = "$commit"
+          test "$(git rev-parse --verify "$GITHUB_REF^{commit}")" = "$commit"
+          git show-ref --verify --quiet "refs/remotes/origin/$SOURCE_BRANCH"
+          git merge-base --is-ancestor "$commit" "refs/remotes/origin/$SOURCE_BRANCH"
           python tools/ci.py check-tag --tag "$GITHUB_REF_NAME"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
   tested:
     needs: verify
     uses: ./.github/workflows/ci.yml
@@ -74,10 +80,19 @@ jobs:
           test "${#wheels[@]}" -eq 5
           cp "${wheels[@]}" verified/
           cd verified
+          export LC_ALL=C
+          shopt -s nullglob dotglob
+          files=(*)
+          wheels=(*.whl)
+          zips=(*.zip)
+          test "${#files[@]}" -eq 11
+          test "${#wheels[@]}" -eq 5
+          test "${#zips[@]}" -eq 5
+          sha256sum -- *.zip *.whl | cmp - SHA256SUMS
           sha256sum --check --strict SHA256SUMS
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
   release:
-    needs: pypi
+    needs: [verify, pypi]
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -95,7 +110,22 @@ jobs:
       - name: Publish only the verified assets
         working-directory: dist
         env:
+          COMMIT: ${{ needs.verify.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.whl *.zip SHA256SUMS
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob dotglob
+          files=(*)
+          wheels=(*.whl)
+          zips=(*.zip)
+          test "${#files[@]}" -eq 11
+          test "${#wheels[@]}" -eq 5
+          test "${#zips[@]}" -eq 5
+          sha256sum -- *.zip *.whl | cmp - SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          flags=()
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq '.object.sha')
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$head" != "$COMMIT" ]]; then flags+=(--latest=false); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" *.whl *.zip SHA256SUMS

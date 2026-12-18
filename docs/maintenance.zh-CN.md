@@ -29,7 +29,12 @@ python tools/ci.py installed
 
 ## 发布隔离
 
-普通分支、PR 和手动 CI 仅验证，产物短期保存。正式发布另需用户确认。确认后才允许维护者使用已审核的完整 SHA、已存在的匹配 `v` 标签和受保护的发布环境。GitHub 必须实际将该标签识别为 protected，提交必须可从默认分支到达。禁止为通过校验而解除保护。在 `tangyoha/tmd-grammers` 为 `publish.yml` 配置 `pypi` 的 Trusted Publisher 和 `release` 审批环境。构建通过后，PyPI 步骤只接收 wheel，GitHub Release 校验摘要后附加 wheel、原生包及校验值。主程序随后从正式版本重新装包和测试。不要向 PyPI 上传源码包或同版本重打包。
+分支推送、PR 和手动 CI 只验证构建。发布由管理员推送新的受保护版本标签触发。只有准备正式发行时才推送标签，推送之后没有人工审批步骤。每次只推一个标签。
+
+- 确认 `dev` 上的目标提交已通过五个平台的 CI，`Cargo.toml` 和 `pyproject.toml` 版本一致。标签必须为 `v主版本.次版本.补丁`，例如 `v0.6.0`。按标签重新编译并核对所有安装包。标签所指提交必须在 `dev` 历史内。
+- `tangyoha/tmd-grammers` 使用 `publish.yml` 和 `pypi` 环境作为 PyPI Trusted Publisher。`release` 环境负责 GitHub Release。两套环境只允许 `v*` 标签部署。一个规则集限定管理员创建版本标签，另一个禁止修改和删除，后者不允许管理员例外。
+- 如果发布失败，先核对 PyPI 上的实际版本、每个文件的 SHA-256 和 GitHub 资产。只重跑失败的任务。不要替换版本标签或混用不同构建的同名 wheel。已有部分上传时先核查差异，必要时修订版本重新发行。
+- 首次启用时先确认 PyPI 的待发布者绑定正确。引擎发行成功后，主程序才能用固定版本从 PyPI 验证正式安装路径。
 
 ## 同步官方 Grammers
 
