@@ -15,7 +15,9 @@ def mark(line):
 
 
 hello = json.loads(sys.stdin.buffer.readline())
+assert hello["proxy"] is None
 assert set(hello) == {
+    "proxy",
     "v",
     "epoch",
     "max_bytes",

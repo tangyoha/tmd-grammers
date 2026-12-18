@@ -63,6 +63,9 @@ def checked_proxy(proxy):
     try:
         ipaddress.ip_address(host)
     except ValueError:
+        last = host.rsplit(".", 1)[-1]
+        if not re.search("[A-Za-z]", last) or last.lower().startswith("0x"):
+            raise ValueError("invalid_proxy") from None
         if not all(
             re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
             for part in host.split(".")

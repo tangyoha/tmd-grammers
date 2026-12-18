@@ -22,6 +22,10 @@ impl Proxy {
             Ok(IpAddr::V4(ip)) => ip.to_string(),
             Err(_)
                 if self.hostname.len() <= 253
+                    && self.hostname.rsplit('.').next().is_some_and(|s| {
+                        s.bytes().any(|b| b.is_ascii_alphabetic())
+                            && !s.to_ascii_lowercase().starts_with("0x")
+                    })
                     && self.hostname.split('.').all(|part| {
                         (1..=63).contains(&part.len())
                             && !part.starts_with('-')
