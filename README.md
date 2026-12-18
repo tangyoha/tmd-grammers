@@ -59,7 +59,7 @@ Once `0.6.0` is available on PyPI, you can omit `--no-index --find-links=wheelho
 
 In the downloader's `config.yaml`, set `telegram_backend: rust_ipc` and remove the old `download_engine` key. Use a local SOCKS5 or mixed proxy port. Replace `7897` in the examples with your own port.
 
-For a new profile, start the downloader in an interactive terminal or run the login helper directly.
+First login requires an interactive terminal. In that terminal, start the downloader or run the login helper directly.
 
 ```console
 python -m tmd_grammers.login --proxy-port 7897
@@ -140,7 +140,7 @@ The worker commits completed files and receipts without overwriting existing tar
 
 Messages include `topic_created`. A topic creation event uses its own message ID as `topic_id`. Other forum messages carry their actual topic ID, including `1` for General. Non-forum messages get no default topic. Cross-chat replies need a trusted topic root. Service messages only help locate the topic.
 
-With `UserClient.deliver`, `source_topic` filters the source and is checked again before sending without changing the operation key. Pass the destination separately as `topic`. Use `None` for General. Older General receipts still prevent duplicate delivery.
+With `UserClient.deliver`, `source_topic` filters the source and is checked again before sending without changing the operation key. Pass the destination separately as `topic`. Use `None` for General. Passing `topic=1` raises `invalid_topic`. Older General receipts still prevent duplicate delivery.
 
 ## Upgrading to 0.6.0
 

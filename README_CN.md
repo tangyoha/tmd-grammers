@@ -59,7 +59,7 @@ python -c "from importlib.metadata import version; print(version('tmd-grammers')
 
 在下载器的 `config.yaml` 中设置 `telegram_backend: rust_ipc`，移除旧的 `download_engine`。代理使用本机 SOCKS5 或混合端口。请将示例中的 `7897` 换成本机实际端口。
 
-首次使用时，可以从交互式终端启动下载器，也可以单独运行登录命令。
+首次登录需要交互式终端。请在终端中启动下载器，或在同一终端单独运行以下命令。
 
 ```console
 python -m tmd_grammers.login --proxy-port 7897
@@ -140,7 +140,7 @@ python -m tmd_grammers.reconcile sessions/user-v2.db
 
 消息包含布尔字段 `topic_created`。话题创建事件以自身消息 ID 作为 `topic_id`。其他论坛消息返回实际话题号，General 为 `1`。非论坛消息没有默认话题。跨群引用缺少可信根消息时不推断话题。服务消息只参与定位。
 
-`UserClient.deliver` 的 `source_topic` 限定来源，发送前会再次核对，原操作键保持不变。目标话题单独传 `topic`。发送到 General 请传 `None`。旧账本中的 General 回执仍会拦截重复投递。
+`UserClient.deliver` 的 `source_topic` 限定来源，发送前会再次核对，原操作键保持不变。目标话题单独传 `topic`。发送到 General 请传 `None`。传入 `topic=1` 会触发 `invalid_topic`。旧账本中的 General 回执仍会拦截重复投递。
 
 ## 升级到 0.6.0
 
