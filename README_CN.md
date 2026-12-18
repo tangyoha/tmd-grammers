@@ -1,0 +1,162 @@
+<h1 align="center">tmd-grammers</h1>
+
+<p align="center">
+  <a href="https://github.com/tangyoha/tmd-grammers/actions/workflows/ci.yml"><img alt="Engine CI" src="https://github.com/tangyoha/tmd-grammers/actions/workflows/ci.yml/badge.svg?branch=dev"></a>
+  <a href="https://github.com/tangyoha/tmd-grammers/blob/dev/pyproject.toml"><img alt="CPython 3.11 to 3.15" src="https://img.shields.io/badge/Python-3.11%E2%80%933.15-3776AB?logo=python&logoColor=white"></a>
+  <a href="https://github.com/tangyoha/tmd-grammers/blob/dev/docs/SPEC-002-user-ipc.md"><img alt="IPC v2" src="https://img.shields.io/badge/IPC-v2-00796B"></a>
+  <a href="https://github.com/tangyoha/tmd-grammers/blob/dev/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue"></a>
+</p>
+
+<h3 align="center">
+  <a href="https://github.com/tangyoha/tmd-grammers/blob/dev/README.md">English</a><span> · </span>
+  <a href="https://github.com/tangyoha/telegram_media_downloader">主项目</a><span> · </span>
+  <a href="https://github.com/tangyoha/telegram_media_downloader/discussions/categories/ideas">功能建议</a><span> · </span>
+  <a href="https://github.com/tangyoha/tmd-grammers/issues">报告问题</a><span> · </span>
+  <a href="https://github.com/tangyoha/telegram_media_downloader/discussions">讨论</a><span> · </span>
+  <a href="https://t.me/TeegramMediaDownload">Telegram 社区</a>
+</h3>
+
+<br />
+
+## 项目简介
+
+**tmd-grammers** 让 Python 应用通过异步接口操作 Telegram 用户账号。一个 wheel 包含 Python SDK 和 Rust 引擎。引擎作为子进程常驻，多次请求共用一对标准输入输出管道，无需监听本地端口。
+
+**想按频道和消息号下载，或通过 Bot 发命令？** 请从 [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) 开始。主程序 3.0.0 候选版使用 `tmd-grammers 0.6.0`。以下说明适用于单独安装引擎或将它接入自己的程序。
+
+| 组件 | 负责的功能 |
+| --- | --- |
+| [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) | 配置、Bot 命令、过滤、队列、进度、Web 界面和本地业务状态 |
+| [tmd-grammers](https://github.com/tangyoha/tmd-grammers) | 用户登录、聊天记录、相册、讨论、权限、下载和以用户身份发送消息 |
+| [grammers-tmd](https://github.com/tangyoha/grammers-tmd) | 基于 [Grammers](https://codeberg.org/Lonami/grammers) 0.12.0 的 MTProto 实现，固定到指定提交，使用 Telegram Layer 233 |
+
+## 安装
+
+在虚拟环境中使用 **CPython 3.11–3.15**。根据操作系统和 CPU 选择 wheel。包内已包含原生程序，安装时无需 Rust 工具链。
+
+| 操作系统 | CPU | 要求 |
+| --- | --- | --- |
+| Windows | x86-64 | 64 位 Python |
+| Linux | x86-64、ARM64 | glibc 2.28 或更高版本 |
+| macOS | Intel、Apple 芯片 | macOS 11 或更高版本，同时满足所选 Python 版本的要求 |
+
+### 安装候选版本
+
+1. 从同一次已审核的 [引擎构建](https://github.com/tangyoha/tmd-grammers/actions/workflows/ci.yml) 中下载两个产物。`tmd-wheels` 包含各平台的 wheel，`tmd-native` 包含 `SHA256SUMS`。
+2. 将对应平台 wheel 的 SHA-256 与 `SHA256SUMS` 中的同名记录比对。确认一致后，把 wheel 放到 `wheelhouse/`。
+3. 激活虚拟环境，运行以下命令。
+
+```console
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.6.0
+python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
+```
+
+确认 PyPI 已有 `0.6.0` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
+
+## 配置
+
+### 首次登录
+
+在下载器的 `config.yaml` 中设置 `telegram_backend: rust_ipc`，移除旧的 `download_engine`。代理使用本机 SOCKS5 或混合端口。请将示例中的 `7897` 换成本机实际端口。
+
+首次使用时，可以从交互式终端启动下载器，也可以单独运行登录命令。
+
+```console
+python -m tmd_grammers.login --proxy-port 7897
+```
+
+如需读取现有配置中的 `api_id`、`api_hash` 和可选的 `telegram_user_id`，先安装 `ruamel.yaml`，再给命令加上 `--config config.yaml`。省略该参数时，按终端提示输入。请勿把凭证提交到代码仓库。
+
+已有凭证时直接启动下载器。登录命令会拒绝覆盖已有凭证。每个配置目录同时只允许一个用户主连接。Bot 使用独立身份，用户授权不要复制给 Pyrogram。
+
+### 重启后复用登录状态
+
+| 系统 | 默认配置目录 | 需要保留的文件 |
+| --- | --- | --- |
+| Windows | `%USERPROFILE%\.telegram_media_downloader\default` | `grammers.dpapi`，由当前 Windows 用户的 DPAPI 保护 |
+| Linux 和 macOS | `$HOME/.telegram_media_downloader/default` | `grammers.vault` 和配套的 `profile.key` |
+
+- Linux 和 macOS 可用绝对路径 `TMD_PROFILE_DIR`、`TMD_KEY_FILE` 分开指定配置目录和密钥文件。目录权限设为 `0700`，文件设为 `0600`。密文和密钥应分开备份。若密钥丢失，需恢复原密钥才能启动。
+- 跨系统或更换 Windows 用户时请独立登录。不要复制同一份授权并发登录。
+- 首次绑定后保留下载器的 `sessions/user-v2.db`。它记录账号和应用绑定关系、发送回执及监听进度。
+- 首次登录和 Bot 模式需要显式指定本机代理端口。Linux 和 macOS 请一直保留代理配置。
+
+## 使用方法
+
+下面的只读示例会打印公开频道最近最多五条消息的 ID。运行前请先关闭占用同一配置目录的下载器。在自己的应用中，可在整个运行期间复用一个 `UserClient`。
+
+```python
+import asyncio
+from pathlib import Path
+
+from tmd_grammers import UserClient
+
+
+async def main():
+    root = Path("downloads")
+    root.mkdir(exist_ok=True)
+    async with UserClient(root, proxy="socks5://127.0.0.1:7897") as user:
+        channel = await user.resolve_chat("telegram")
+        async for message in user.history(channel["id"], ascending=False, limit=5):
+            print(message["id"])
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### 下载调度
+
+默认的 `schedule="priority"` 允许最多四个文件同时处于下载状态。每个数据中心优先为队首可执行文件派发分片。该文件没有可派发的分片时，下一个文件可以使用空闲连接。所有数据中心共享账号级限流。
+
+| 参数或行为 | 说明 |
+| --- | --- |
+| `schedule="single"` | 一次下载一个文件，沿用相同的自适应调度。每个进程只选一种模式。 |
+| `connections` | 每个媒体数据中心最多 8 条连接。缺少媒体路由时，普通连接上限为 1。可用 `connections=2` 降低上限。 |
+| 请求窗口 | 每片 128 KiB。每条连接从 4 片起步，最多增至 16 片。全账号最多 128 片在途。 |
+| 续传和空闲回收 | 兼容 128、256、512 KiB 的断点记录。空闲 15 秒后回收下载连接，保留有效授权和会话数量，重置窗口。 |
+
+### 进度与故障恢复
+
+`await user.status(restart=False)` 只查询已有进程，返回当前下载数、连接数和窗口等信息。查询不会启动新进程。
+
+| 指标 | 含义 |
+| --- | --- |
+| `rps` | 最近一秒发出的文件请求数 |
+| `part_retries` / `session_replays` | 分片重试次数和协议层补发次数，分开统计 |
+| `flood_waits` / `cooldown_ms` | 账号累计等待次数和剩余冷却毫秒数 |
+
+进程重启会重置计数，已持久化的冷却时间仍然有效。SDK 在启动和恢复时都校验身份。只读请求和有校验的下载可以在断线后有限重试。发送过程中若管道中断，SDK 不会自动重发，请先核对目标消息。
+
+先停止下载器，再检查待核实操作。核对完成前保留原数据库和文件。
+
+```console
+python -m tmd_grammers.reconcile sessions/user-v2.db
+```
+
+引擎提交已完成文件和回执时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
+
+### 论坛话题
+
+消息包含布尔字段 `topic_created`。话题创建事件以自身消息 ID 作为 `topic_id`。其他论坛消息返回实际话题号，General 为 `1`。非论坛消息没有默认话题。跨群引用缺少可信根消息时不推断话题。服务消息只参与定位。
+
+`UserClient.deliver` 的 `source_topic` 限定来源，发送前会再次核对，原操作键保持不变。目标话题单独传 `topic`。发送到 General 请传 `None`。旧账本中的 General 回执仍会拦截重复投递。
+
+## 升级到 0.6.0
+
+单文件和批量任务都使用主项目的 `chat` 范围或 `UserClient`。0.6.0 移除了 IPC v1、`legacy`、`Downloader`、`--bridge`、`--resident`、`--queue` 和直接传入链接的旧命令。底层 `--user` 入口要求 IPC v2 握手。Windows 保留离线 `--repair-alias` 命令。
+
+## 参与开发
+
+从源码构建时，请连同已固定版本的底层库一起克隆。
+
+```console
+git clone --recurse-submodules https://github.com/tangyoha/tmd-grammers.git
+cd tmd-grammers
+```
+
+以下文档介绍实现、维护和发布流程。
+
+- [构建、同步上游与回滚](https://github.com/tangyoha/tmd-grammers/blob/dev/docs/maintenance.zh-CN.md) · [分仓边界](https://github.com/tangyoha/tmd-grammers/blob/dev/docs/SPEC-001-grammers-split.md)
+- [IPC v2](https://github.com/tangyoha/tmd-grammers/blob/dev/docs/SPEC-002-user-ipc.md) · [下载调度](https://github.com/tangyoha/tmd-grammers/blob/dev/docs/SPEC-006-resident-ipc.md) · [论坛话题](https://github.com/tangyoha/tmd-grammers/blob/dev/docs/SPEC-007-topic-scope.md)
+- [0.6.0 发布检查](https://github.com/tangyoha/tmd-grammers/blob/dev/docs/SPEC-008-release.md) · [MIT 许可证](https://github.com/tangyoha/tmd-grammers/blob/dev/LICENSE)
