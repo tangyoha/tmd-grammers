@@ -91,6 +91,30 @@ pub struct Sent {
     pub ids: Vec<Option<i32>>,
 }
 
+/// Preflight policy for the signed-in sender. Telegram can still reject a
+/// particular write. Message lengths count characters, entity ranges use UTF-16.
+#[derive(Clone, Copy, Serialize)]
+pub struct DeliveryLimits {
+    caption: usize,
+    text: usize,
+}
+
+impl DeliveryLimits {
+    pub fn for_account(premium: bool) -> Self {
+        if premium {
+            Self {
+                caption: 4096,
+                text: 8192,
+            }
+        } else {
+            Self {
+                caption: 1024,
+                text: 4096,
+            }
+        }
+    }
+}
+
 struct Item {
     media: Option<e::InputMedia>,
     text: String,
@@ -99,7 +123,7 @@ struct Item {
 }
 
 impl Send {
-    pub fn validate(&self) -> Result<Vec<i64>> {
+    pub fn validate(&self, limits: DeliveryLimits) -> Result<Vec<i64>> {
         if canonical(&self.source)? == 777000 || canonical(&self.target)? == 777000 {
             return Err("write_forbidden");
         }
@@ -129,8 +153,13 @@ impl Send {
             {
                 return Err("invalid_delivery");
             }
-            if m.text.encode_utf16().count() > 4096 {
-                return Err("text_too_long");
+            let (maximum, error) = if m.media_id.is_some() {
+                (limits.caption, "caption_too_long")
+            } else {
+                (limits.text, "text_too_long")
+            };
+            if m.text.chars().count() > maximum {
+                return Err(error);
             }
             Entity::validate(&m.text, &m.entities)?;
             last = m.message_id;
@@ -173,7 +202,6 @@ fn check_source(
     member: &Member,
     raw: &e::Message,
     job: &Send,
-    premium: bool,
 ) -> Result<Option<Media>> {
     let e::Message::Message(m) = raw else {
         return Err("unsupported_message");
@@ -201,9 +229,6 @@ fn check_source(
     if let Some(meta) = &media {
         if !dest.permissions.media.contains(&meta.kind) {
             return Err("media_forbidden");
-        }
-        if member.text.encode_utf16().count() > if premium { 2048 } else { 1024 } {
-            return Err("caption_too_long");
         }
         let ephemeral = match m.media.as_ref() {
             Some(e::MessageMedia::Photo(x)) => x.ttl_seconds.is_some(),
@@ -316,7 +341,7 @@ impl Account<'_> {
         mut open: impl FnMut(&Member, &LocalFile) -> Result<File>,
         mut progress: impl FnMut(i32, u64, u64),
     ) -> Result<Sent> {
-        let randoms = job.validate()?;
+        let randoms = job.validate(DeliveryLimits::for_account(self.me.chat.premium))?;
         let source = self.fresh(&job.source).await?;
         let mut dest = self.fresh(&job.target).await?;
         if job.reply.is_some()
@@ -351,14 +376,7 @@ impl Account<'_> {
         // Validate every member before uploading the first byte.
         for (index, (member, original)) in job.members.iter().zip(&originals).enumerate() {
             let original = original.as_ref().ok_or("no_message")?;
-            let info = check_source(
-                &source,
-                &dest,
-                member,
-                &original.raw,
-                job,
-                self.me.chat.premium,
-            )?;
+            let info = check_source(&source, &dest, member, &original.raw, job)?;
             if job.members.len() > 1 {
                 let kind = album_kind(info.as_ref().ok_or("invalid_album")?.kind)?;
                 if group.replace(kind).is_some_and(|old| old != kind) {
@@ -439,14 +457,7 @@ impl Account<'_> {
                 return Err("wrong_message");
             }
             for (m, original) in job.members.iter().zip(current) {
-                check_source(
-                    &fresh,
-                    &dest,
-                    m,
-                    &original.ok_or("no_message")?.raw,
-                    job,
-                    self.me.chat.premium,
-                )?;
+                check_source(&fresh, &dest, m, &original.ok_or("no_message")?.raw, job)?;
             }
         }
         self.publish(job, &dest, items, randoms, started).await
@@ -487,6 +498,61 @@ mod tests {
             file: None,
         }
     }
+    #[test]
+    fn sender_limits_count_characters_and_preserve_utf16_entity_ranges() {
+        for (premium, caption, body) in [(false, 1024, 4096), (true, 4096, 8192)] {
+            let limits = DeliveryLimits::for_account(premium);
+            for (mode, media, maximum, error) in [
+                (Mode::Copy, false, body, "text_too_long"),
+                (Mode::Copy, true, caption, "caption_too_long"),
+                (Mode::Upload, true, caption, "caption_too_long"),
+            ] {
+                let mut job = Send {
+                    operation_id: "f".repeat(64),
+                    source: "-99".into(),
+                    source_scope: None,
+                    target: "44".into(),
+                    mode,
+                    topic: None,
+                    reply: None,
+                    members: vec![Member {
+                        media_id: media.then(|| "photo:1".to_owned()),
+                        size: media.then_some(7),
+                        group_id: None,
+                        file: (mode == Mode::Upload).then(|| LocalFile {
+                            path: "photo.jpg".to_owned(),
+                            sha256: "a".repeat(64),
+                        }),
+                        text: "a".repeat(maximum),
+                        ..member(1)
+                    }],
+                };
+                assert_eq!(job.validate(limits), Ok(vec![1]));
+                job.members[0].text.push('b');
+                assert_eq!(job.validate(limits), Err(error));
+                let m = &mut job.members[0];
+                m.text = "a".repeat(maximum - 1) + "🧭";
+                m.entities = vec![
+                    Entity {
+                        kind: "bold".into(),
+                        offset: 0,
+                        length: maximum as i32 + 1,
+                        value: None,
+                    },
+                    Entity {
+                        kind: "italic".into(),
+                        offset: maximum as i32 - 1,
+                        length: 2,
+                        value: None,
+                    },
+                ];
+                assert_eq!(job.validate(limits), Ok(vec![1]));
+                job.members[0].entities[1].length = 1;
+                assert_eq!(job.validate(limits), Err("invalid_entity"));
+            }
+        }
+    }
+
     #[test]
     fn source_scope_checks_the_current_forum_before_publication() {
         let peer = e::Peer::Channel(t::PeerChannel { channel_id: 12345 });
@@ -569,7 +635,6 @@ mod tests {
                 &job.members[0],
                 &e::Message::Message(m.clone()),
                 &job,
-                false,
             )
             .map(|_| ())
         };
@@ -589,6 +654,7 @@ mod tests {
 
     #[test]
     fn member_list_and_target_are_bound_before_any_network_call() {
+        let limits = DeliveryLimits::for_account(false);
         let mut job = Send {
             operation_id: "f".repeat(64),
             source: "-99".into(),
@@ -599,15 +665,15 @@ mod tests {
             reply: Some(13),
             members: vec![member(1), member(2)],
         };
-        assert_eq!(job.validate().unwrap(), vec![1, 2]);
+        assert_eq!(job.validate(limits).unwrap(), vec![1, 2]);
         job.topic = Some(1);
-        assert_eq!(job.validate(), Err("invalid_delivery"));
+        assert_eq!(job.validate(limits), Err("invalid_delivery"));
         job.topic = Some(9);
         job.target = "777000".into();
-        assert_eq!(job.validate(), Err("write_forbidden"));
+        assert_eq!(job.validate(limits), Err("write_forbidden"));
         job.target = "44".into();
         job.source = "777000".into();
-        assert_eq!(job.validate(), Err("write_forbidden"));
+        assert_eq!(job.validate(limits), Err("write_forbidden"));
         job.source = "-99".into();
         let Some(e::InputReplyTo::Message(reply)) = job.reply_to() else {
             panic!()
@@ -626,13 +692,13 @@ mod tests {
         };
         assert_eq!((root.reply_to_msg_id, root.top_msg_id), (9, None));
         job.members[1].random_id = "1".into();
-        assert!(job.validate().is_err());
+        assert!(job.validate(limits).is_err());
         job.members.reverse();
-        assert!(job.validate().is_err());
+        assert!(job.validate(limits).is_err());
         job.members = (1..12).map(member).collect();
-        assert!(job.validate().is_err());
+        assert!(job.validate(limits).is_err());
         job.members = vec![member(1)];
         job.mode = Mode::Upload;
-        assert!(job.validate().is_err());
+        assert!(job.validate(limits).is_err());
     }
 }

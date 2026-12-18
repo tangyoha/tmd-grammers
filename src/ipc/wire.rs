@@ -189,12 +189,16 @@ impl Output {
     }
 
     pub fn ready(&self, me: &tdl_rust::user::Chat, binding: &str) -> Result<()> {
+        let mut identity = json!(me);
+        identity["delivery_limits"] = json!(tdl_rust::user::delivery::DeliveryLimits::for_account(
+            me.premium
+        ));
         self.tx
             .try_send(self.encode(
                 0,
                 "ready",
                 &json!({"version":env!("CARGO_PKG_VERSION"),
-            "capabilities":CAPS,"max_bytes":LIMIT,"identity":me,"binding":binding}),
+            "capabilities":CAPS,"max_bytes":LIMIT,"identity":identity,"binding":binding}),
             )?)
             .map_err(|_| "output")
     }
@@ -224,6 +228,35 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ready_reports_sender_limits_for_both_account_tiers() {
+        for (premium, caption, text) in [(false, 1024, 4096), (true, 4096, 8192)] {
+            let (tx, mut rx) = channel::channel(1);
+            let out = Output {
+                tx,
+                epoch: "b".repeat(32),
+            };
+            let me = tdl_rust::user::Chat {
+                id: "1".into(),
+                kind: "private",
+                title: None,
+                username: None,
+                protected: false,
+                forum: false,
+                premium,
+                linked_id: None,
+            };
+            out.ready(&me, &"a".repeat(64)).unwrap();
+            let frame: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+            let identity = &frame["data"]["identity"];
+            assert_eq!(identity["premium"], premium);
+            assert_eq!(
+                identity["delivery_limits"],
+                json!({"caption":caption,"text":text})
+            );
+        }
+    }
+
     #[tokio::test]
     async fn slow_pipe_reserves_terminal_capacity() {
         let (tx, mut rx) = channel::channel(24);

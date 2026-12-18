@@ -5,6 +5,8 @@ mod unix;
 #[cfg(unix)]
 use unix::check_partial;
 #[cfg(unix)]
+pub use unix::publish_download;
+#[cfg(unix)]
 pub use unix::{publish_unix, unlink_unix};
 #[cfg(windows)]
 mod publish;
@@ -82,7 +84,53 @@ pub struct DiskTimings {
     pub queue_limit: usize,
     /// Present only for callers that verify the complete file before publication.
     pub verified_sha256: Option<[u8; 32]>,
+    /// Captured from the verified handle after publication. Never infer ownership
+    /// by reopening the output path, which might already name another file.
+    pub published_identity: Option<[u8; 32]>,
     pub verification: Duration,
+}
+
+/// A deletion guard, separate from content verification. Failure to obtain a
+/// reliable file ID must not turn an otherwise valid download into a failure.
+pub fn file_identity(file: &File) -> Option<[u8; 32]> {
+    let mut hash = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().ok()?;
+        if !m.is_file() || m.nlink() != 1 || m.ino() == 0 {
+            return None;
+        }
+        hash.update(b"unix-file-v1");
+        hash.update(m.dev().to_le_bytes());
+        hash.update(m.ino().to_le_bytes());
+        // Inode numbers can be reused. Include the last status change, sampled
+        // after rename/link publication so the publication itself is accounted for.
+        hash.update(m.ctime().to_le_bytes());
+        hash.update(m.ctime_nsec().to_le_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is live and info is writable throughout this call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.nNumberOfLinks != 1
+            || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+        {
+            return None;
+        }
+        hash.update(b"windows-file-v1");
+        hash.update(info.dwVolumeSerialNumber.to_le_bytes());
+        hash.update(info.nFileIndexHigh.to_le_bytes());
+        hash.update(info.nFileIndexLow.to_le_bytes());
+        hash.update(info.ftCreationTime.dwHighDateTime.to_le_bytes());
+        hash.update(info.ftCreationTime.dwLowDateTime.to_le_bytes());
+    }
+    Some(hash.finalize().into())
 }
 
 /// Called with the digest of the locked, synced file before it gets a final name.
@@ -805,9 +853,10 @@ where
     };
     #[cfg(unix)]
     let cleanup_pending = {
-        publish_unix(&file, &partials.0, destination)?;
+        publish_download(&file, &partials.0, destination)?;
         unlink_unix(&hashes, &partials.1).is_err()
     };
+    let published_identity = verified_sha256.and_then(|_| file_identity(&file));
     drop((file, hashes));
     let publish = publish_start.elapsed();
     progress(size, size);
@@ -822,6 +871,7 @@ where
         early_flushes,
         early_flush,
         verified_sha256,
+        published_identity,
         verification,
     })
 }

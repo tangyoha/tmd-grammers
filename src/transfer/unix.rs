@@ -16,9 +16,9 @@ fn parent(path: &Path) -> crate::Result<File> {
     File::open(path.parent().ok_or("unsafe_path")?).map_err(|_| "unsafe_path")
 }
 #[allow(clippy::unnecessary_cast)]
-fn same(file: &File, dir: &File, name: &CString) -> crate::Result<()> {
+fn same_with_links(file: &File, dir: &File, name: &CString, links: u64) -> crate::Result<()> {
     let meta = file.metadata().map_err(|_| "unsafe_file")?;
-    if !meta.is_file() || meta.nlink() != 1 {
+    if !meta.is_file() || meta.nlink() != links {
         return Err("unsafe_file");
     }
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -36,15 +36,58 @@ fn same(file: &File, dir: &File, name: &CString) -> crate::Result<()> {
     }
     // SAFETY: successful fstatat above.
     let stat = unsafe { stat.assume_init() };
-    if stat.st_dev as u64 != meta.dev() || stat.st_ino != meta.ino() || stat.st_nlink != 1 {
+    if stat.st_dev as u64 != meta.dev()
+        || stat.st_ino != meta.ino()
+        || stat.st_nlink as u64 != links
+    {
         return Err("unsafe_file");
     }
     Ok(())
 }
+fn same(file: &File, dir: &File, name: &CString) -> crate::Result<()> {
+    same_with_links(file, dir, name, 1)
+}
+
 pub(super) fn check_partial(file: &File, path: &Path) -> crate::Result<()> {
     same(file, &parent(path)?, &name(path)?).map_err(|_| "unsafe_partial")
 }
 pub fn publish_unix(file: &File, from: &Path, to: &Path) -> crate::Result<()> {
+    publish(file, from, to, false)
+}
+
+/// Allow the Linux hard-link fallback only for complete downloads and
+/// their checksums. Credential files retain the stricter rename contract.
+pub fn publish_download(file: &File, from: &Path, to: &Path) -> crate::Result<()> {
+    publish(file, from, to, true)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn link_exclusive(file: &File, dir: &File, a: &CString, b: &CString) -> crate::Result<()> {
+    same(file, dir, a)?;
+    let fd = dir.as_raw_fd();
+    // SAFETY: both single-component names are relative to the held parent.
+    // linkat never replaces an existing target, including a dangling symlink.
+    if unsafe { libc::linkat(fd, a.as_ptr(), fd, b.as_ptr(), 0) } != 0 {
+        return Err(match std::io::Error::last_os_error().kind() {
+            ErrorKind::AlreadyExists => "output_exists",
+            _ => "publish",
+        });
+    }
+    // A crash here leaves two immutable names. The normal open and cleanup
+    // guards reject multi-link files instead of resuming writes through them.
+    same_with_links(file, dir, a, 2)?;
+    same_with_links(file, dir, b, 2)?;
+    // SAFETY: a is the just-verified original entry in this directory.
+    if unsafe { libc::unlinkat(fd, a.as_ptr(), 0) } != 0 {
+        return Err("publish");
+    }
+    same(file, dir, b)?;
+    dir.sync_all().map_err(|_| "publish")
+}
+
+fn publish(file: &File, from: &Path, to: &Path, allow_link: bool) -> crate::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = allow_link;
     if from.parent() != to.parent() {
         return Err("unsafe_path");
     }
@@ -68,7 +111,17 @@ pub fn publish_unix(file: &File, from: &Path, to: &Path) -> crate::Result<()> {
     #[cfg(target_os = "macos")]
     let rc = unsafe { libc::renameatx_np(fd, a.as_ptr(), fd, b.as_ptr(), libc::RENAME_EXCL) };
     if rc != 0 {
-        return Err(match std::io::Error::last_os_error().kind() {
+        let error = std::io::Error::last_os_error();
+        #[cfg(target_os = "linux")]
+        if allow_link
+            && matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            )
+        {
+            return link_exclusive(file, &dir, &a, &b);
+        }
+        return Err(match error.kind() {
             ErrorKind::AlreadyExists => "output_exists",
             _ => "publish",
         });
@@ -89,6 +142,32 @@ pub fn unlink_unix(file: &File, path: &Path) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn link_publication_is_exclusive_and_never_reuses_linked_partials() {
+        let dir = std::env::temp_dir().join(format!("link-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let (from, to) = (dir.join("a"), dir.join("b"));
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        let f = File::open(&from).unwrap();
+        let parent = parent(&from).unwrap();
+        let publish = || link_exclusive(&f, &parent, &name(&from).unwrap(), &name(&to).unwrap());
+        assert_eq!(publish(), Err("output_exists"));
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+        fs::remove_file(&to).unwrap();
+        // Simulate a killed worker between link and unlink. Never open
+        // that linked partial for another write or treat it as disposable.
+        fs::hard_link(&from, &to).unwrap();
+        assert!(check_partial(&f, &from).is_err());
+        assert!(unlink_unix(&f, &from).is_err());
+        fs::remove_file(&to).unwrap();
+        publish().unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        unlink_unix(&f, &to).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
     #[test]
     fn cannot_replace_or_unlink_another_file() {
         let dir = std::env::temp_dir().join(format!("publish-{}", getrandom::u64().unwrap()));

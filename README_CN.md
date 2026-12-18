@@ -22,7 +22,7 @@
 
 **tmd-grammers** 让 Python 应用通过异步接口操作 Telegram 用户账号。一个 wheel 包含 Python SDK 和 Rust 引擎。引擎作为子进程常驻，多次请求共用一对标准输入输出管道，无需监听本地端口。
 
-**想按频道和消息号下载，或通过 Bot 发命令？** 请从 [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) 开始。主程序 3.0.0 候选版使用 `tmd-grammers 0.6.0`。以下说明适用于单独安装引擎或将它接入自己的程序。
+**想按频道和消息号下载，或通过 Bot 发命令？** 请从 [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) 开始。主程序 3.0.0 候选版使用 `tmd-grammers 0.6.1`。以下说明适用于单独安装引擎或将它接入自己的程序。
 
 | 组件 | 负责的功能 |
 | --- | --- |
@@ -47,11 +47,11 @@
 3. 激活虚拟环境，运行以下命令。
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.6.0
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.6.1
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-确认 PyPI 已有 `0.6.0` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
+确认 PyPI 已有 `0.6.1` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
 
 ## 配置
 
@@ -135,6 +135,10 @@ python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
 引擎提交已完成文件和回执时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
+
+Linux 挂载不支持独占改名时，下载文件和回执可通过同目录硬链接独占创建。遇到冲突或链接数异常会停止提交。凭据存储不走此回退。迁移文件时请一并保留隐藏的 `.tdl-*` 回执和断点。
+
+0.6.1 上传后清理要求已确认投递、SHA-256 一致、原文件身份凭证（`.owner`）匹配。缺凭证、换成同内容新文件或上传路径发生变化时均保留文件。旧版下载仍可凭原摘要校验复用。仅当其余载荷完全一致时，已确认上传才允许换路径复用回执。请保留账本。旧记录改名后无法匹配时，应先恢复原路径。
 
 ### 论坛话题
 

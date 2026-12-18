@@ -72,7 +72,8 @@ impl Check {
                 }
                 #[cfg(unix)]
                 {
-                    if result.is_err() || crate::transfer::publish_unix(&file, &tmp, path).is_err()
+                    if result.is_err()
+                        || crate::transfer::publish_download(&file, &tmp, path).is_err()
                     {
                         let _ = crate::transfer::unlink_unix(&file, &tmp);
                         return Err("write_queue_hash");

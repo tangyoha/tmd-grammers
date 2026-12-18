@@ -22,7 +22,7 @@
 
 **tmd-grammers** gives Python applications an asynchronous interface to a Telegram user account. One wheel contains the Python SDK and a Rust worker. The worker stays running across requests and communicates with Python over private stdin and stdout pipes. It opens no local listening port.
 
-**Want to download files from a chat or a Bot command?** Start with [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader). Its 3.0.0 release candidate uses `tmd-grammers 0.6.0`. The instructions below are for installing or embedding the engine.
+**Want to download files from a chat or a Bot command?** Start with [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader). Its 3.0.0 release candidate uses `tmd-grammers 0.6.1`. The instructions below are for installing or embedding the engine.
 
 | Component | Responsibilities |
 | --- | --- |
@@ -47,11 +47,11 @@ Use CPython **3.11–3.15** in a virtual environment. Choose the wheel for your 
 3. Activate your virtual environment and run the following commands.
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.6.0
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.6.1
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-Once `0.6.0` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
+Once `0.6.1` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
 
 ## Configuration
 
@@ -135,6 +135,10 @@ python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
 The worker commits completed files and receipts without overwriting existing targets. It uses open handles on [Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info), `renameat2(RENAME_NOREPLACE)` on Linux and `renameatx_np(RENAME_EXCL)` on macOS. A path outside the download root, a file conflict or an unsupported filesystem stops the operation and preserves recovery state.
+
+On Linux, if exclusive rename is unsupported, download destinations and receipts may use exclusive hard-link creation in the same directory. A conflict or an unexpected link count stops publication. This fallback does not apply to credentials. Keep the hidden `.tdl-*` files alongside downloads and checkpoints.
+
+In 0.6.1, cleanup after an upload requires a confirmed delivery and a matching local file identity proof (`.owner`) in addition to the original SHA-256. A missing proof, an identical replacement file, or a changed upload path keeps the file. Legacy downloads can still be verified without the new proof. Only a confirmed upload can reuse a receipt after a path change, and all other payload fields must match. Preserve the journal. If a legacy entry cannot be matched after a rename, first restore the original path.
 
 ### Forum topics
 

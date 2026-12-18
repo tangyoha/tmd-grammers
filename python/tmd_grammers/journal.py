@@ -23,6 +23,26 @@ def _digest(value):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def _upload_fingerprint(payload):
+    """Ignore only local paths, and only for content-addressed uploads."""
+    if payload["mode"] != "upload":
+        return None
+    members = []
+    for member in payload["members"]:
+        file = member.get("file")
+        if not (
+            isinstance(file, dict)
+            and isinstance(file.get("path"), str) and file["path"]
+            and isinstance(file.get("sha256"), str)
+            and re.fullmatch("[a-f0-9]{64}", file["sha256"])
+            and member.get("media_id")
+            and type(member.get("size")) is int and member["size"] >= 0
+        ):
+            return None
+        members.append(dict(member, file={k: v for k, v in file.items() if k != "path"}))
+    return _digest(dict(payload, members=members))
+
+
 def _valid_ids(ids, n):
     if not isinstance(ids, list) or len(ids) != n:
         return False
@@ -56,6 +76,9 @@ class Journal:
                     fingerprint TEXT NOT NULL,source TEXT NOT NULL,target TEXT NOT NULL,
                     mode TEXT NOT NULL,topic INTEGER,reply INTEGER,
                     state TEXT NOT NULL,reason TEXT,updated INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS upload_fingerprints(
+                    operation TEXT PRIMARY KEY REFERENCES deliveries(operation) ON DELETE CASCADE,
+                    digest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS members(
                     operation TEXT NOT NULL REFERENCES deliveries(operation),
                     position INTEGER NOT NULL,source_id INTEGER NOT NULL,
@@ -150,6 +173,13 @@ class Journal:
             (operation,),
         ).fetchall()
 
+    def matches_original(self, operation, payload):
+        """Cleanup must never follow a confirmed receipt to a different path."""
+        return self.db.execute(
+            "SELECT 1 FROM deliveries WHERE operation=? AND fingerprint=? AND state='confirmed'",
+            (operation, _digest(payload)),
+        ).fetchone() is not None
+
     def begin(self, payload):
         account = self.account
         if account is None or not self._bound:
@@ -198,6 +228,7 @@ class Journal:
             ]
         )
         fingerprint = _digest(payload)
+        upload = _upload_fingerprint(payload)
         now = int(time.time())
         with self.transaction():
             row = self.db.execute(
@@ -206,7 +237,16 @@ class Journal:
             ).fetchone()
             if row:
                 if row[0] != fingerprint:
-                    raise UserError("operation_payload_mismatch")
+                    if row[1] != "confirmed" or not upload or not self.db.execute(
+                        "SELECT 1 FROM upload_fingerprints WHERE operation=? AND digest=?",
+                        (key, upload),
+                    ).fetchone():
+                        raise UserError("operation_payload_mismatch")
+                elif upload:
+                    # Backfill legacy rows only with proof of the exact old payload.
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO upload_fingerprints VALUES(?,?)", (key, upload)
+                    )
                 stored = self._members(key)
                 if [m["message_id"] for m in members] != [r[0] for r in stored]:
                     raise UserError("invalid_journal")
@@ -255,6 +295,10 @@ class Journal:
                         now,
                     ),
                 )
+                if upload:
+                    self.db.execute(
+                        "INSERT INTO upload_fingerprints VALUES(?,?)", (key, upload)
+                    )
                 for index, m in enumerate(members):
                     self.db.execute(
                         "INSERT INTO members VALUES(?,?,?,?,NULL)",

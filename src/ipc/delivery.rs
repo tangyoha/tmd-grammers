@@ -102,12 +102,30 @@ impl paths::Root {
             return Err("sha256_mismatch");
         }
         let file = file.into_std().await;
+        let out = self.output(&job.item.path, false)?;
+        let key = job.item.key(user_id, out.stable())?;
+        let identity = tdl_rust::transfer::file_identity(&file).ok_or("missing_identity")?;
+        let (marker, proof) = download::owner_receipt(&out.path, &key, &job.sha256, identity);
+        let mut owner = paths::open_file(&marker, true)?.ok_or("missing_identity")?;
+        let mut bytes = [0; 64];
+        if owner.metadata().map_err(|_| "missing_identity")?.len() != 64
+            || std::io::Read::read_exact(&mut owner, &mut bytes).is_err()
+            || bytes.as_slice() != queue::hex_digest(proof).as_bytes()
+            || tdl_rust::transfer::file_identity(&file) != Some(identity)
+        {
+            return Err("missing_identity");
+        }
+        // Retire only the marker we checked, and only after successful cleanup.
+        // A stale marker cannot authorize a different file at this path.
         #[cfg(windows)]
-        tdl_rust::transfer::unlink_open(&file)?;
+        {
+            tdl_rust::transfer::unlink_open(&file)?;
+            let _ = tdl_rust::transfer::unlink_open(&owner);
+        }
         #[cfg(unix)]
         {
-            let out = self.output(&job.item.path, false)?;
             tdl_rust::transfer::unlink_unix(&file, &out.path)?;
+            let _ = tdl_rust::transfer::unlink_unix(&owner, &marker);
         }
         Ok(json!(true))
     }
@@ -146,6 +164,10 @@ mod tests {
             fs::write(&out.path, b"data").unwrap();
             assert_eq!(root.cleanup_for(55, job()).await, Err("missing_receipt"));
             fs::write(download::receipt(&out.path, &key), &sha256).unwrap();
+            // A pre-upgrade digest is enough to reuse the download, never to delete it.
+            assert!(root.local(55, &item, &sha256, false).is_ok());
+            assert_eq!(root.cleanup_for(55, job()).await, Err("missing_identity"));
+            assert_eq!(fs::read(&out.path).unwrap(), b"data");
             assert_eq!(root.cleanup_for(56, job()).await, Err("missing_receipt"));
             let mut wrong = job();
             wrong.item.media_id = "document:43".into();
@@ -154,8 +176,33 @@ mod tests {
             assert_eq!(root.cleanup_for(55, job()).await, Err("sha256_mismatch"));
             assert_eq!(fs::read(&out.path).unwrap(), b"swap");
             fs::write(&out.path, b"data").unwrap();
+            let identify =
+                || tdl_rust::transfer::file_identity(&File::open(&out.path).unwrap()).unwrap();
+            let original = identify();
+            download::record_owner(&out.path, &key, &sha256, original);
+            let (old, _) = download::owner_receipt(&out.path, &key, &sha256, original);
+            let proof = fs::read(&old).unwrap();
+            // Keep the first inode allocated. The replacement has identical
+            // bytes, the same path, and the same account/media SHA-256 receipt.
+            fs::rename(&out.path, out.path.with_file_name("original.bin")).unwrap();
+            fs::write(&out.path, b"data").unwrap();
+            assert!(root.local(55, &item, &sha256, false).is_ok());
+            assert_eq!(root.cleanup_for(55, job()).await, Err("missing_identity"));
+            assert_eq!(fs::read(&out.path).unwrap(), b"data");
+            let fresh = identify();
+            assert_ne!(original, fresh);
+            let (marker, _) = download::owner_receipt(&out.path, &key, &sha256, fresh);
+            // A copied or pre-existing sidecar must not be accepted or overwritten.
+            fs::write(&marker, &proof).unwrap();
+            download::record_owner(&out.path, &key, &sha256, fresh);
+            assert_eq!(fs::read(&marker).unwrap(), proof);
+            assert_eq!(root.cleanup_for(55, job()).await, Err("missing_identity"));
+            fs::remove_file(&marker).unwrap();
+            download::record_owner(&out.path, &key, &sha256, fresh);
             assert_eq!(root.cleanup_for(55, job()).await, Ok(json!(true)));
             assert!(!out.path.exists());
+            assert!(!marker.exists());
+            assert_eq!(fs::read(&old).unwrap(), proof);
             assert_eq!(root.cleanup_for(55, job()).await, Err("missing_output"));
         }
         fs::remove_dir_all(tmp).unwrap();

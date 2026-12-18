@@ -722,8 +722,12 @@ class UserClient:
                 ):
                     raise SendUnknown("send_unknown")
             retained = []
-            if cleanup and mode == "upload" and not (cancelled and cancelled()):
+            if cleanup is True and mode == "upload" and not (cancelled and cancelled()):
+                relocated = body is None and not journal.matches_original(key, payload)
                 for m in payload["members"]:
+                    if relocated:
+                        retained.append(m["message_id"])
+                        continue
                     try:
                         item = dict(
                             peer=source,

@@ -18,6 +18,10 @@ fn delivery_error(error: ControlError) -> &'static str {
         }
         ControlError::Rpc(InvocationError::Rpc(r)) if r.code == 401 => "unauthorized",
         ControlError::Rpc(InvocationError::Rpc(r)) if matches!(r.code, 420 | 429) => "flood_wait",
+        ControlError::Rpc(InvocationError::Rpc(r)) if r.is("MEDIA_CAPTION_TOO_LONG") => {
+            "caption_too_long"
+        }
+        ControlError::Rpc(InvocationError::Rpc(r)) if r.is("MESSAGE_TOO_LONG") => "text_too_long",
         ControlError::Rpc(InvocationError::Rpc(r))
             if [
                 "CHAT_WRITE_FORBIDDEN",
@@ -28,7 +32,6 @@ fn delivery_error(error: ControlError) -> &'static str {
                 "TOPIC_DELETED",
                 "MEDIA_INVALID",
                 "MESSAGE_EMPTY",
-                "MESSAGE_TOO_LONG",
                 "ENTITY_BOUNDS_INVALID",
                 "CHAT_SEND_MEDIA_FORBIDDEN",
                 "USER_BANNED_IN_CHANNEL",
@@ -314,6 +317,14 @@ mod tests {
             "send_rejected"
         );
         assert_eq!(delivery_error(error(500, "SENSITIVE")), "send_unknown");
+        assert_eq!(
+            delivery_error(error(400, "MEDIA_CAPTION_TOO_LONG")),
+            "caption_too_long"
+        );
+        assert_eq!(
+            delivery_error(error(400, "MESSAGE_TOO_LONG")),
+            "text_too_long"
+        );
         assert_eq!(delivery_error(error(420, "FLOOD_WAIT")), "flood_wait");
     }
 }

@@ -61,6 +61,31 @@ pub(super) fn receipt(path: &Path, key: &str) -> PathBuf {
     path.with_file_name(format!(".tdl-{key}.sha256"))
 }
 
+// Keep the original 64-byte digest format. The separate, exclusive receipt
+// authorizes cleanup of just one published file, never an identical replacement.
+pub(super) fn owner_receipt(
+    path: &Path,
+    key: &str,
+    digest: &str,
+    identity: [u8; 32],
+) -> (PathBuf, [u8; 32]) {
+    let mut hash = Sha256::new();
+    hash.update(b"tmd-owner-v1\0");
+    hash.update(key.as_bytes());
+    hash.update(identity);
+    // A stale receipt must not block a fresh publication at the same path.
+    let name = format!(".tdl-{:x}.owner", hash.clone().finalize());
+    hash.update(digest.as_bytes());
+    (path.with_file_name(name), hash.finalize().into())
+}
+
+pub(super) fn record_owner(path: &Path, key: &str, digest: &str, identity: [u8; 32]) {
+    let (marker, proof) = owner_receipt(path, key, digest, identity);
+    // A missing/unwritable marker means retain the file. Never overwrite an
+    // existing entry or make download completion depend on optional cleanup.
+    let _ = queue::Check::Record(marker).verify(proof);
+}
+
 pub(super) fn check(path: &Path, key: &str) -> Result<queue::Check> {
     let target = receipt(path, key);
     let Some(mut file) = paths::regular(&target)? else {
@@ -221,6 +246,17 @@ impl Service<'_> {
             self.cleanup_pending.set(self.cleanup_pending.get() + 1);
         }
         let digest = queue::hex_digest(disk.verified_sha256.ok_or("missing_verification")?);
+        if let Some(identity) = disk.published_identity {
+            // Only a freshly published download can establish ownership. The
+            // verified-skip path must never issue or refresh a cleanup receipt.
+            let out = out.clone();
+            let key = key.to_owned();
+            let digest = digest.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                record_owner(&out.path, &key, &digest, identity)
+            })
+            .await;
+        }
         Ok(
             json!({"bytes":item.size,"sha256":digest,"skipped":false,"reused_bytes":accounting.reused(item.size),"cleanup_pending":disk.cleanup_pending,"part_retries":accounting.retries.get(),"part_size":part_size,"verify_ms":disk.verification.as_millis() as u64}),
         )

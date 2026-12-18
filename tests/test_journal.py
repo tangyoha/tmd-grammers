@@ -140,6 +140,48 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(UserError, "account_mismatch"):
             restarted.bind(55)
 
+    async def test_confirmed_upload_survives_rename_without_cleaning_new_file(self):
+        client = self.client("normal")
+        p = dict(payload(), mode="upload")
+        m = p["members"][0]
+        m["file"] = {"path": "Old/clip.mp4", "sha256": "0" * 64}
+        first = await client.deliver(self.journal, **p)
+        self.journal.close()
+        self.journal = Journal(self.path)
+        self.addCleanup(self.journal.close)
+        self.journal.bind(41)
+        m["file"]["path"] = "New/clip.mp4"
+        result = await client.deliver(self.journal, **p, cleanup=True)
+        self.assertTrue(result["duplicate"])
+        self.assertEqual(result["ids"], first["ids"])
+        self.assertEqual(result["retained"], [9])
+        self.assertEqual(self.log.read_text().splitlines().count("send"), 1)
+        self.assertNotIn("cleanup", self.log.read_text())
+        for change in (
+            {"text": "edited"}, {"media_id": "document:88"}, {"size": 43},
+            {"file": {"path": "New/clip.mp4", "sha256": "1" * 64}},
+        ):
+            with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+                self.journal.begin(dict(p, members=[dict(m, **change)]))
+
+    def test_relocation_requires_confirmation_and_a_known_fingerprint(self):
+        p = dict(payload(), mode="upload")
+        m = p["members"][0]
+        m["file"] = {"path": "old/a", "sha256": "0" * 64}
+        op, _, _ = self.journal.begin(p)
+        m["file"]["path"] = "new/a"
+        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+            self.journal.begin(p)
+        self.journal.finish(op, [12])
+        # Simulate a pre-upgrade database with only the original full hash.
+        self.journal.db.execute("DELETE FROM upload_fingerprints")
+        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+            self.journal.begin(p)
+        m["file"]["path"] = "old/a"
+        self.assertEqual(self.journal.begin(p), (op, None, [12]))
+        m["file"]["path"] = "new/a"
+        self.assertEqual(self.journal.begin(p), (op, None, [12]))
+
     async def test_receipt_before_cleanup_and_failed_cleanup_is_safe(self):
         client = self.client("normal")
         p = payload()
