@@ -113,10 +113,8 @@ class LoginPipe:
         try:
             await asyncio.wait_for(p.wait(), 7)
         except TimeoutError:
-            try:
+            with suppress(OSError):
                 p.terminate()
-            except ProcessLookupError:
-                pass
             try:
                 await asyncio.wait_for(p.wait(), 3)
             except TimeoutError:

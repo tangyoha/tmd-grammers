@@ -25,6 +25,9 @@ impl Fake {
 }
 impl Api for Fake {
     async fn switch(&mut self, dc: i32) -> Result<()> {
+        if dc == 99 {
+            std::future::pending::<()>().await;
+        }
         self.dc = dc;
         Ok(())
     }
@@ -239,4 +242,26 @@ async fn qr_network_migration_reexports_without_a_token() {
         .await
         .unwrap();
     assert_eq!(fake.calls, [(2, "export"), (5, "export"), (4, "import")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_dc_migration_times_out_or_stops_on_cancel() {
+    for cancel in [false, true] {
+        let mut fake = Fake::new(vec![Step::Migrate(99, None)]);
+        let (tx, mut lines) = mpsc::channel(1);
+        let (_u, mut updates) = mpsc::channel(2);
+        let (result, _) = tokio::join!(
+            drive(&mut fake, true, &mut lines, &mut updates, |_| Ok(())),
+            async {
+                if cancel {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    tx.send(Ok(json!({"action":"cancel"}))).await.unwrap();
+                }
+            }
+        );
+        assert_eq!(
+            result,
+            Err(if cancel { "cancelled" } else { "login_timeout" })
+        );
+    }
 }

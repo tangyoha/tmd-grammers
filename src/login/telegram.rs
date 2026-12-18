@@ -15,9 +15,6 @@ pub(super) struct Telegram<'a> {
 
 fn rpc(e: InvocationError) -> Result<Step> {
     if let InvocationError::Rpc(r) = &e {
-        if matches!(r.code, 420 | 429) || r.is("FLOOD_WAIT") || r.is("FLOOD_PREMIUM_WAIT") {
-            return Ok(Step::Flood(r.value.unwrap_or(60).max(1)));
-        }
         for (name, reason) in [
             ("PHONE_CODE_EXPIRED", "code_expired"),
             ("PHONE_CODE_HASH_EMPTY", "code_expired"),
@@ -35,6 +32,9 @@ fn rpc(e: InvocationError) -> Result<Step> {
             if r.is(name) {
                 return Err(reason);
             }
+        }
+        if matches!(r.code, 420 | 429) || r.is("FLOOD_WAIT") || r.is("FLOOD_PREMIUM_WAIT") {
+            return Ok(Step::Flood(r.value.unwrap_or(60).max(1)));
         }
         if r.is("SESSION_PASSWORD_NEEDED") {
             return Ok(Step::Password(None));
@@ -189,4 +189,24 @@ impl Api for Telegram<'_> {
             }
         }
     }
+}
+
+#[test]
+fn specific_flood_errors_precede_generic_waits() {
+    let failure = |name: &str| {
+        rpc(InvocationError::Rpc(
+            tl::types::RpcError {
+                error_code: 420,
+                error_message: name.into(),
+            }
+            .into(),
+        ))
+    };
+    assert!(matches!(failure("PHONE_NUMBER_FLOOD"), Err("phone_flood")));
+    assert!(matches!(failure("PHONE_CODE_FLOOD"), Err("phone_flood")));
+    assert!(matches!(
+        failure("API_ID_PUBLISHED_FLOOD"),
+        Err("api_restricted")
+    ));
+    assert!(matches!(failure("FLOOD_WAIT_42"), Ok(Step::Flood(42))));
 }

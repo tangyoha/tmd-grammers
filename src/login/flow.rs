@@ -104,7 +104,11 @@ pub(super) async fn drive(
                 if migrations > 2 || (!qr && token.is_some()) {
                     return Err("invalid_dc");
                 }
-                api.switch(dc).await?;
+                tokio::select! {
+                    biased;
+                    _ = lines.recv() => return Err("cancelled"),
+                    r = timeout(Duration::from_secs(45),api.switch(dc)) => r.map_err(|_|"login_timeout")??,
+                }
                 call = token.map_or(if qr { Call::Export } else { Call::Send }, Call::Import);
                 continue;
             }

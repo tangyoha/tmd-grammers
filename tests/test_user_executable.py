@@ -57,6 +57,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "invalid_proxy"):
                 UserClient(self.root, proxy={**proxy, **bad})
 
+    async def test_login_terminate_race_still_reaps_child(self):
+        from unittest.mock import AsyncMock, Mock
+        from tmd_grammers.login import LoginPipe
+
+        pipe = LoginPipe()
+        proc = pipe.process = Mock()
+        proc.wait = AsyncMock(side_effect=[TimeoutError, 0])
+        proc.terminate.side_effect = PermissionError
+        await pipe.close()
+        self.assertEqual(proc.wait.await_count, 2)
+        self.assertIsNone(pipe.process)
+
     async def test_first_login_exclusivity_and_worker_reaping(self):
         from tmd_grammers.login import LoginPipe
         from tmd_grammers.protocol import spawn
