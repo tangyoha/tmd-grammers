@@ -189,7 +189,8 @@ def login(port=None, config=None, *, expected_user_id=None, proxy=None):
                         try:
                             worker.wait(3)
                         except subprocess.TimeoutExpired:
-                            worker.kill()
+                            with suppress(OSError):
+                                worker.kill()
                             worker.wait()
 
 
