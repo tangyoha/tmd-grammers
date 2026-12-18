@@ -87,9 +87,11 @@ pub(super) async fn drive(
     let mut call = if qr { Call::Export } else { Call::Send };
     let mut stale = 0;
     loop {
-        let step = timeout(Duration::from_secs(45), api.invoke(call))
-            .await
-            .map_err(|_| "login_timeout")??;
+        let step = tokio::select! {
+            biased;
+            _ = lines.recv() => return Err("cancelled"),
+            r = timeout(Duration::from_secs(45),api.invoke(call)) => r.map_err(|_|"login_timeout")??,
+        };
         let mut error = None;
         match step {
             Step::Accepted => return Ok(()),
@@ -99,11 +101,11 @@ pub(super) async fn drive(
             }
             Step::Migrate(dc, token) => {
                 migrations += 1;
-                if migrations > 2 || qr != token.is_some() {
+                if migrations > 2 || (!qr && token.is_some()) {
                     return Err("invalid_dc");
                 }
                 api.switch(dc).await?;
-                call = token.map_or(Call::Send, Call::Import);
+                call = token.map_or(if qr { Call::Export } else { Call::Send }, Call::Import);
                 continue;
             }
             Step::Qr(expires, token) => {
@@ -176,7 +178,9 @@ pub(super) async fn drive(
             )?;
             let a = answer(lines).await?;
             match a.action.as_str() {
-                "resend" if resend == Some(0) => call = Call::Resend(ch.hash.clone()),
+                "resend" if ch.resend_at.is_some_and(|at| Instant::now() >= at) => {
+                    call = Call::Resend(ch.hash.clone())
+                }
                 "resend" => {
                     error = Some("resend_unavailable");
                     continue;
@@ -184,7 +188,7 @@ pub(super) async fn drive(
                 "code" if !a.value.trim().is_empty() && a.value.len() <= 256 => {
                     call = Call::SignIn {
                         hash: ch.hash.clone(),
-                        code: a.value,
+                        code: a.value.trim().to_owned(),
                         email: ch.channel == "email",
                     };
                 }

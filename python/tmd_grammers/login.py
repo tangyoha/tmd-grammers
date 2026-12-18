@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import warnings
+from contextlib import suppress
 from pathlib import Path
 
 from .client import _EXECUTABLE, DownloadError, _error
@@ -62,13 +63,12 @@ class LoginPipe:
             expected_user_id=expected_user_id,
             proxy=checked_proxy(proxy),
         )
-        creation = asyncio.create_task(spawn([str(_EXECUTABLE), "--login"]))
         try:
-            try:
-                self.process = await asyncio.shield(creation)
-            except asyncio.CancelledError:
-                self.process = await creation
-                raise
+            self.process, interrupted = await _finish(
+                spawn([str(_EXECUTABLE), "--login"])
+            )
+            if interrupted:
+                raise asyncio.CancelledError
             if await asyncio.wait_for(self.receive(), 15) != {"event": "login"}:
                 raise DownloadError("protocol")
             await self.send(frame)
@@ -108,7 +108,8 @@ class LoginPipe:
 
     async def _close(self):
         p = self.process
-        p.stdin.close()
+        with suppress(OSError):
+            p.stdin.close()
         try:
             await asyncio.wait_for(p.wait(), 7)
         except TimeoutError:
@@ -179,12 +180,19 @@ def login(port=None, config=None, *, expected_user_id=None, proxy=None):
                     worker.stdin.flush()
                 raise DownloadError("login_worker_exited")
             finally:
-                worker.stdin.close()
+                with suppress(OSError):
+                    worker.stdin.close()
                 if worker.poll() is None:
                     try:
                         worker.wait(7)
                     except subprocess.TimeoutExpired:
-                        worker.kill()
+                        with suppress(OSError):
+                            worker.terminate()
+                        try:
+                            worker.wait(3)
+                        except subprocess.TimeoutExpired:
+                            worker.kill()
+                            worker.wait()
 
 
 def main():

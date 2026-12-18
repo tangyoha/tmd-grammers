@@ -4,7 +4,7 @@ use super::{
     Client, Login, Result, classify,
     flow::{Api, Call, Step},
 };
-use grammers_client::{InvocationError, SignInError, client::PasswordToken, tl};
+use grammers_client::{InvocationError, client::PasswordToken, tl};
 use tl::enums::auth::{Authorization, LoginToken, SentCode, SentCodeType};
 use tl::functions::auth;
 
@@ -106,7 +106,18 @@ impl Api for Telegram<'_> {
                     except_ids: vec![],
                 })
                 .await
-                .map_or_else(rpc, token),
+                .map_or_else(
+                    |e| match e {
+                        InvocationError::Rpc(r) if r.code == 303 => Ok(Step::Migrate(
+                            r.value
+                                .and_then(|n| i32::try_from(n).ok())
+                                .ok_or("invalid_dc")?,
+                            None,
+                        )),
+                        e => rpc(e),
+                    },
+                    token,
+                ),
             Call::Import(token_bytes) => c
                 .invoke(&auth::ImportLoginToken { token: token_bytes })
                 .await
@@ -172,18 +183,9 @@ impl Api for Telegram<'_> {
                     Ok(i) => i,
                     Err(e) => return rpc(e),
                 };
-                match c
-                    .check_password(PasswordToken::new(info.into()), value)
+                c.submit_password(PasswordToken::new(info.into()), value)
                     .await
-                {
-                    Ok(_) => Ok(Step::Accepted),
-                    Err(SignInError::InvalidPassword(_)) => {
-                        Ok(Step::Password(Some("wrong_password")))
-                    }
-                    Err(SignInError::Other(e)) => rpc(e),
-                    Err(SignInError::SignUpRequired) => Err("signup_required"),
-                    _ => Err("login_failed"),
-                }
+                    .map_or_else(rpc, accepted)
             }
         }
     }

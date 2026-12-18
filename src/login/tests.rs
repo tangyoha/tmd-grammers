@@ -197,3 +197,46 @@ fn lines_and_phone_are_bounded() {
     login.phone = "+12345678".into();
     login.validate().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn wait_before_first_resend_is_checked_at_answer_time() {
+    let mut fake = Fake::new(vec![
+        Step::Code {
+            hash: "old".into(),
+            channel: "sms",
+            length: Some(5),
+            resend: Some(30),
+        },
+        Step::Accepted,
+    ]);
+    let (tx, mut lines) = mpsc::channel(1);
+    let (_u, mut updates) = mpsc::channel(1);
+    let mut count = 0;
+    drive(&mut fake, false, &mut lines, &mut updates, |_| {
+        count += 1;
+        assert_eq!(count, 1);
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            tx.send(Ok(json!({"action":"resend"}))).await.unwrap();
+        });
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(fake.calls, [(2, "send"), (2, "resend")]);
+}
+#[tokio::test]
+async fn qr_network_migration_reexports_without_a_token() {
+    let mut fake = Fake::new(vec![
+        Step::Migrate(5, None),
+        Step::Migrate(4, Some(vec![42])),
+        Step::Accepted,
+    ]);
+    let (_tx, mut lines) = mpsc::channel(1);
+    let (_u, mut updates) = mpsc::channel(1);
+    drive(&mut fake, true, &mut lines, &mut updates, |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(fake.calls, [(2, "export"), (5, "export"), (4, "import")]);
+}

@@ -200,7 +200,11 @@ pub(super) async fn first(path: &Path) -> Result<Value> {
     // be revoked here. Existing profiles never reach this code.
     let saved = async {
         result?;
-        let account = verify(&client, &session, &login).await?;
+        let account = tokio::select! {
+            biased;
+            _ = lines.recv() => return Err("cancelled"),
+            r = verify(&client, &session, &login) => r?,
+        };
         emit(json!({"event":"authorized"}))?;
         let decision = timeout(Duration::from_secs(10), lines.recv())
             .await
