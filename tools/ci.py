@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 from check_grammers import TARGET, TARGETS, check_pin
+from check_pypi import verify_published
 from check_wheel import BINARY_MEMBER, check_wheel
 from native_audit import audit_worker
 
@@ -102,7 +103,7 @@ def build(out):
         "-s",
         "tests",
         "-p",
-        "test_build.py",
+        "test_build*.py",
     )
     run(sys.executable, "-m", "build", "--no-isolation", "--wheel", "--outdir", out)
     wheel = out / wheel_name(TARGETS[TARGET])
@@ -209,7 +210,8 @@ def native_archives(folder, tags):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "phase", choices=["rust", "fork", "build", "installed", "assemble", "check-tag"]
+        "phase",
+        choices=["rust", "fork", "build", "installed", "assemble", "published", "check-tag"],
     )
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
     parser.add_argument("--versions", nargs="+", choices=VERSIONS, default=VERSIONS)
@@ -241,6 +243,11 @@ def main():
         installed(output, args.versions)
     elif args.phase == "assemble":
         assemble(output)
+    elif args.phase == "published":
+        verify_published(
+            {wheel_name(tag) for tag in TARGETS.values()},
+            os.environ.get("TESTED_WHEELS", ""),
+        )
 
 
 if __name__ == "__main__":

@@ -55,6 +55,8 @@ jobs:
     uses: ./.github/workflows/ci.yml
   pypi:
     needs: tested
+    outputs:
+      wheels: ${{ steps.checksums.outputs.wheels }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: pypi
@@ -70,6 +72,7 @@ jobs:
           name: tmd-native
           path: verified
       - name: Match every wheel to the tested checksums before uploading
+        id: checksums
         shell: bash
         run: |
           set -euo pipefail
@@ -90,9 +93,35 @@ jobs:
           test "${#zips[@]}" -eq 5
           sha256sum -- *.zip *.whl | cmp - SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+          {
+            echo 'wheels<<EOF'
+            sha256sum -- *.whl
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-  release:
+  published:
     needs: [verify, pypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Read back all five public wheels and verify the tested SHA-256 digests
+        env:
+          TESTED_WHEELS: ${{ needs.pypi.outputs.wheels }}
+        run: |
+          echo "PyPI upload has completed. A failed check cannot roll it back."
+          echo "For propagation delays, rerun only the failed jobs."
+          python tools/ci.py published
+  release:
+    needs: [verify, published]
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
