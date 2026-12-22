@@ -107,17 +107,14 @@ async def _finish(operation, *, propagate=False):
     interrupted = False
     while not task.done():
         try:
-            await asyncio.shield(task)
+            # Cancelling wait() leaves our task alone. A cancelled shield can
+            # log its exception on 3.14.7 even though we read the result below.
+            await asyncio.wait((task,))
         except asyncio.CancelledError:
             interrupted = True
-        except Exception:
-            # Observe the result below, after honoring external cancellation.
-            break
     if interrupted and propagate and not task.cancelled():
         error = task.exception()
-        if error is None or (
-            isinstance(error, UserError) and str(error) == "cancelled"
-        ):
+        if error is None or (type(error) is UserError and str(error) == "cancelled"):
             raise asyncio.CancelledError
     return task.result(), interrupted
 
@@ -148,14 +145,13 @@ class Connection:
         )
 
     async def open(self, command, hello):
-        creation = asyncio.create_task(spawn(command))
         try:
-            self.proc = await asyncio.shield(creation)
-        except asyncio.CancelledError:
-            self.proc = await creation
-            raise
+            self.proc, interrupted = await _finish(spawn(command))
         except OSError:
             raise UserError("worker_start_failed") from None
+        if interrupted:
+            # The caller closes this connection and needs the process handle.
+            raise asyncio.CancelledError
         try:
             self.proc.stdin.write(
                 encode(
@@ -337,11 +333,16 @@ class Connection:
         _, future, interrupted = await self.submit(message)
         if interrupted:
             raise asyncio.CancelledError
-        try:
-            return await asyncio.wait_for(asyncio.shield(future), timeout)
-        except asyncio.TimeoutError:
-            self._fail(PipeLost("worker_unresponsive"))
-            raise self.broken from None
+        return await self._reply(future, timeout, "worker_unresponsive")
+
+    async def _reply(self, future, timeout, failure):
+        # The pump owns the reply even if its caller stops waiting.
+        if not future.done():
+            done, _ = await asyncio.wait((future,), timeout=timeout)
+            if not done:
+                self._fail(PipeLost(failure))
+                raise self.broken
+        return future.result()
 
     async def cancel(self, number, future, *, propagate=False):
         result, _ = await _finish(self._cancel(number, future), propagate=propagate)
@@ -354,13 +355,7 @@ class Connection:
             except UserError:
                 if not future.done():
                     self._fail(PipeLost("cancel_failed"))
-        try:
-            return await asyncio.wait_for(
-                asyncio.shield(future), 40 if self.closing else 30
-            )
-        except asyncio.TimeoutError:
-            self._fail(PipeLost("cancel_timeout"))
-            raise self.broken from None
+        return await self._reply(future, 40 if self.closing else 30, "cancel_timeout")
 
     async def close(self):
         try:
@@ -374,13 +369,14 @@ class Connection:
                     pass
         finally:
             self.closing = True
-            if self.reader:
-                self.reader.cancel()
-                await asyncio.gather(self.reader, return_exceptions=True)
-            self._fail(PipeLost("closed"))
-            cleanup = self._reaper or asyncio.create_task(reap(self.proc))
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await cleanup
-                raise
+            await _finish(self._cleanup(), propagate=True)
+
+    async def _cleanup(self):
+        if self.reader:
+            self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
+        self._fail(PipeLost("closed"))
+        if self._reaper is not None:
+            await self._reaper
+        else:
+            await reap(self.proc)

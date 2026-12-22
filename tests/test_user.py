@@ -1,15 +1,162 @@
 """v2 subprocess coverage uses no Telegram session or network."""
+
 import asyncio
+import gc
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from tmd_grammers import DownloadCancelled, UserClient, UserError, SendUnknown
-from tmd_grammers.protocol import decimal
+from tmd_grammers import DownloadCancelled, SendUnknown, UserClient, UserError
+from tmd_grammers.protocol import Connection, PipeLost, _finish, decimal
 
 
-class UserPipeTests(unittest.IsolatedAsyncioTestCase):
+class CheckedLoop(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        loop = asyncio.get_running_loop()
+        original = loop.get_exception_handler()
+        reports = []
+
+        def record(loop, context):
+            reports.append(context.get("message"))
+            if original is None:
+                loop.default_exception_handler(context)
+            else:
+                original(loop, context)
+
+        async def check():
+            try:
+                await asyncio.sleep(0)
+                gc.collect()
+                await asyncio.sleep(0)
+                self.assertEqual(reports, [])
+            finally:
+                loop.set_exception_handler(original)
+
+        loop.set_exception_handler(record)
+        # Cleanups are LIFO. Keep observing until client.close() has finished.
+        self.addAsyncCleanup(check)
+
+
+class CancellationTests(CheckedLoop):
+    async def interrupt(self, run, outcome=None):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def blocked(*args):
+            started.set()
+            await release.wait()
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        task = asyncio.create_task(run(blocked))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        return await asyncio.wait_for(task, 3)
+
+    async def test_finish_preserves_result_and_error_priority(self):
+        def finish(blocked):
+            return _finish(blocked(), propagate=True)
+
+        def keep(blocked):
+            return _finish(blocked())
+
+        self.assertEqual(await self.interrupt(keep, "receipt"), ("receipt", True))
+        with self.assertRaisesRegex(UserError, "cancelled"):
+            await self.interrupt(keep, UserError("cancelled"))
+        with self.assertRaises(asyncio.CancelledError):
+            await self.interrupt(keep, asyncio.CancelledError())
+        for value in ("ok", UserError("cancelled"), asyncio.CancelledError()):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.interrupt(finish, value)
+        for error in (
+            PipeLost("cancelled"),
+            UserError("worker_not_reaped"),
+            TimeoutError(),
+        ):
+            with self.assertRaises(type(error)) as caught:
+                await self.interrupt(finish, error)
+            self.assertIs(caught.exception, error)
+
+    async def test_cancelled_open_retains_worker_for_cleanup(self):
+        connection = Connection()
+        worker = SimpleNamespace(returncode=None, stdin=None)
+
+        async def opening(spawn):
+            with patch("tmd_grammers.protocol.spawn", spawn):
+                await connection.open([], {})
+
+        with self.assertRaises(asyncio.CancelledError):
+            await self.interrupt(opening, worker)
+        self.assertIs(connection.proc, worker)
+        with patch("tmd_grammers.protocol.reap") as reap:
+            await connection.close()
+            reap.assert_awaited_once_with(worker)
+        with self.assertRaisesRegex(UserError, "worker_start_failed"):
+            await self.interrupt(opening, OSError("synthetic"))
+
+    async def test_cancelled_close_joins_existing_reaper_and_surfaces_failure(self):
+        async def closing(blocked):
+            connection = Connection()
+            connection._reaper = asyncio.create_task(blocked())
+            await connection.close()
+
+        with self.assertRaisesRegex(UserError, "worker_not_reaped"):
+            await self.interrupt(closing, UserError("worker_not_reaped"))
+
+    async def test_control_timeout_and_abandoned_reply_do_not_cancel_the_future(self):
+        for timeout in (0, 10):
+            connection = Connection()
+            reply = asyncio.get_running_loop().create_future()
+            connection.pending[1] = (reply, None)
+            with patch.object(connection, "submit", return_value=(1, reply, False)):
+                if timeout == 0:
+                    with self.assertRaisesRegex(PipeLost, "worker_unresponsive"):
+                        await connection.control("ping", timeout=timeout)
+                else:
+                    task = asyncio.create_task(
+                        connection.control("ping", timeout=timeout)
+                    )
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertFalse(reply.done())
+                    connection._fail(PipeLost("closed"))
+            with self.assertRaises(PipeLost):
+                reply.result()
+            self.assertFalse(connection.pending)
+
+    async def test_cancel_timeout_keeps_shutdown_grace_and_fails_pending_replies(self):
+        for closing, seconds in ((False, 30), (True, 40)):
+            connection = Connection()
+            connection.closing = closing
+            reply = asyncio.get_running_loop().create_future()
+            connection.pending[1] = (reply, None)
+            with (
+                patch.object(connection, "control") as control,
+                patch("asyncio.wait", return_value=(set(), {reply})) as wait,
+                self.assertRaisesRegex(PipeLost, "cancel_timeout"),
+            ):
+                await connection._cancel(1, reply)
+            wait.assert_awaited_once_with((reply,), timeout=seconds)
+            if closing:
+                control.assert_not_awaited()
+            else:
+                control.assert_awaited_once_with("cancel", target=1)
+            with self.assertRaisesRegex(PipeLost, "cancel_timeout"):
+                reply.result()
+            self.assertFalse(connection.pending)
+
+
+class UserPipeTests(CheckedLoop):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
