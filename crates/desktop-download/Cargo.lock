@@ -498,6 +498,7 @@ dependencies = [
 name = "grammers-mtsender"
 version = "0.12.0"
 dependencies = [
+ "base64",
  "bytes",
  "grammers-mtproto",
  "grammers-session",
@@ -505,6 +506,7 @@ dependencies = [
  "hickory-resolver",
  "locate-locale",
  "os_info",
+ "percent-encoding",
  "tokio",
  "tokio-socks",
  "tracing",
