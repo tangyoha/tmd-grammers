@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from tmd_grammers import DownloadCancelled, SendUnknown, UserClient, UserError
 from tmd_grammers.protocol import Connection, PipeLost, _finish, decimal
+from tmd_grammers.user import proxy_from_config
 
 
 class CheckedLoop(unittest.IsolatedAsyncioTestCase):
@@ -530,3 +531,36 @@ class UserPipeTests(CheckedLoop):
             for task in [job, *requests]:
                 task.cancel()
             await asyncio.gather(job, *requests, return_exceptions=True)
+
+
+class ProxyConfigTests(unittest.TestCase):
+    def test_same_route_for_legacy_and_modern_yaml(self):
+        current = dict(scheme="socks5", hostname="127.0.0.1", port=1080)
+        legacy = dict(proxy_type=2, addr="LOCALHOST", port="1080", rdns=True)
+        for doc in (
+            {"proxy": current},
+            {"py_proxy": legacy},
+            {"proxy": current, "py_proxy": legacy},
+        ):
+            self.assertEqual(proxy_from_config(doc), current)
+        self.assertEqual(legacy["addr"], "LOCALHOST")
+        for empty in (None, {}):
+            self.assertIsNone(proxy_from_config({"proxy": empty}))
+        self.assertEqual(
+            proxy_from_config({"py_proxy": dict(proxy_type=3, addr="[::1]", port="80")}),
+            dict(scheme="http", hostname="::1", port=80),
+        )
+
+    def test_invalid_or_conflicting_routes_are_not_direct(self):
+        legacy = dict(proxy_type=2, addr="localhost", port=1080)
+        for doc in (
+            {"py_proxy": legacy, "proxy": {}},
+            {"py_proxy": legacy, "proxy": {**legacy, "port": 8080}},
+            {"proxy": {**legacy, "hostname": "different"}},
+            {"proxy": {**legacy, "rdns": 1}},
+            {"proxy": {**legacy, "password": "do-not-echo"}},
+            {"proxy": 0},
+        ):
+            with self.assertRaises(ValueError) as exc:
+                proxy_from_config(doc)
+            self.assertNotIn("do-not-echo", str(exc.exception))

@@ -91,6 +91,56 @@ def checked_proxy(proxy):
     return {k: v for k, v in proxy.items() if v is not None}
 
 
+def _yaml_proxy(proxy):
+    """Normalize master and old Telethon proxy spellings, never a backup route."""
+    if proxy is None or (isinstance(proxy, dict) and not proxy):
+        return None
+    error = ValueError("invalid_proxy")
+    if not isinstance(proxy, dict):
+        raise error
+    data = dict(proxy)
+    for alias, key in (("proxy_type", "scheme"), ("addr", "hostname")):
+        if alias in data:
+            value = data.pop(alias)
+            if key in data and str(value).lower() != str(data[key]).lower():
+                raise ValueError("conflicting_proxy")
+            data[key] = value
+    if "rdns" in data and type(data.pop("rdns")) is not bool:
+        raise error
+    scheme = data.get("scheme")
+    if type(scheme) is int:
+        scheme = {1: "socks4", 2: "socks5", 3: "http"}.get(scheme)
+    if not isinstance(scheme, str):
+        raise error
+    data["scheme"] = scheme.lower()
+    host = data.get("hostname")
+    if isinstance(host, str):
+        if host.startswith("[") and host.endswith("]") and ":" in host:
+            host = host[1:-1]
+        if host.lower() == "localhost":
+            host = "127.0.0.1"
+        data["hostname"] = host.lower()
+    port = data.get("port")
+    if isinstance(port, str) and port.isascii() and port.isdecimal() and len(port) <= 5:
+        data["port"] = int(port)
+    for key in ("username", "password"):
+        if data.get(key) in (None, ""):
+            data.pop(key, None)
+    return checked_proxy(data)
+
+
+def proxy_from_config(config: dict) -> dict | None:
+    """Resolve both supported YAML spellings before starting a login or worker."""
+    if not isinstance(config, dict):
+        raise ValueError("invalid_proxy")
+    choices = [
+        _yaml_proxy(config[name]) for name in ("proxy", "py_proxy") if name in config
+    ]
+    if len(choices) == 2 and choices[0] != choices[1]:
+        raise ValueError("conflicting_proxy")
+    return choices[0] if choices else None
+
+
 def loopback(proxy):
     if proxy == "saved":
         return proxy

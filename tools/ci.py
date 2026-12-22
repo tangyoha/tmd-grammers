@@ -70,6 +70,21 @@ def test_fork():
     run(*args, "--lib")
     run(*args, "--lib", "--features", "grammers-mtsender/proxy")
     run(*args, "--doc", "--features", "grammers-mtsender/proxy")
+    # Cargo exits successfully even if an exact test filter matches nothing.
+    case = "two_factor_auth::tests::rejects_left_padded_short_parameters"
+    result = subprocess.run(
+        [
+            "cargo", "test", "--locked", "--manifest-path",
+            "third_party/grammers/Cargo.toml", "-p", "grammers-crypto",
+            "--lib", case, "--", "--exact", "--format", "pretty", "--color", "never",
+        ],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    print(result.stdout, flush=True)
+    result.check_returncode()
+    require(f"test {case} ... ok" in result.stdout, "Missing two-factor regression test")
 
 
 def wheel_name(tag):

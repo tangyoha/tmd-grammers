@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .client import _EXECUTABLE, DownloadError, _error
 from .protocol import spawn, encode, reap, _finish
-from .user import checked_proxy
+from .user import checked_proxy, proxy_from_config
 
 
 def _credentials(config, expected_user_id=None):
@@ -209,9 +209,7 @@ def main():
             from ruamel.yaml import YAML
 
             cfg = YAML(typ="safe").load(args.config.read_text(encoding="utf-8-sig"))
-            if "py_proxy" in cfg or "proxy" in cfg and cfg["proxy"] == {}:
-                raise ValueError("Use the application to resolve legacy proxy keys")
-            proxy = cfg.get("proxy")
+            proxy = proxy_from_config(cfg)
         login(args.proxy_port, args.config, proxy=proxy)
     except DownloadError as exc:
         raise SystemExit(f"Login stopped ({exc})") from None
