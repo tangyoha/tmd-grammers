@@ -142,7 +142,7 @@ In 0.6.1, cleanup after an upload requires a confirmed delivery and a matching l
 
 ### Forum topics
 
-In 0.7.1, `UserClient.forum_topics` returns one page of forum topic IDs and titles. Use the same chat and search query for each page. Stop when `next` is `None`, even if earlier pages were shorter than the requested limit of 1–100.
+In 0.7.1, `UserClient.forum_topics` returns one page of forum topic IDs and titles. The SDK splits batches containing extra pinned topics to respect the requested limit of 1–100. Pass `next` unchanged to the same client with the same chat and query. Stop when it is `None`, even after a short page. Restart from the first page if a cursor expires.
 
 ```python
 page = await user.forum_topics(chat_id, query="Python", limit=25)

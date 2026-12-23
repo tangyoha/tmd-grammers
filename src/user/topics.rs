@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const LIMIT: usize = 100;
+// Telegram can return pinned and General topics in addition to the requested
+// slice. Leave headroom in the IPC frame and avoid tiny server-side windows.
+const FETCH_SIZE: i32 = 64;
 
 // Telegram's date, top message ID and topic ID, plus rows already inspected.
 // A short page alone does not indicate that pagination is finished.
@@ -54,11 +57,25 @@ impl TopicRequest {
         Ok(())
     }
 
+    // Telegram may include pins or the offset topic itself in the next
+    // window. Use the same rule for a boundary probe and the actual page.
+    fn advances(&self, id: i32, pinned: bool, cursor: Cursor) -> bool {
+        id != cursor[2] && (!pinned || !self.query.is_empty())
+    }
+
+    fn has_successor(&self, probe: &ForumTopics, cursor: Cursor) -> bool {
+        probe.topics.iter().any(|t| {
+            matches!(t, e::ForumTopic::Topic(item)
+                if self.advances(item.id, item.pinned, cursor))
+        })
+    }
+
     fn page(&self, peer: PeerId, raw: ForumTopics) -> Result<TopicPage> {
         if raw.topics.len() > LIMIT || raw.count < 0 {
             return Err("invalid_topic_page");
         }
         let mut topics = Vec::new();
+        let mut pinned = Vec::new();
         let mut ids = HashSet::new();
         let mut last = None;
         for entry in raw.topics {
@@ -72,8 +89,20 @@ impl TopicRequest {
             {
                 return Err("invalid_forum_topic");
             }
-            last = Some((t.date, t.top_message, t.id));
-            topics.push(Topic {
+            // Pinned topics may recur before every chronological page.
+            // Preserve their order on page one but never paginate from a pin.
+            let pin = t.pinned && self.query.is_empty() && self.ids.is_none();
+            if self
+                .cursor
+                .is_some_and(|c| !self.advances(t.id, t.pinned, c))
+            {
+                continue;
+            }
+            if !pin {
+                last = Some((t.date, t.top_message, t.id));
+            }
+            let target = if pin { &mut pinned } else { &mut topics };
+            target.push(Topic {
                 id: t.id,
                 title: if t.title_missing {
                     String::new()
@@ -83,20 +112,35 @@ impl TopicRequest {
             });
         }
 
+        let has_pins = !pinned.is_empty();
+        pinned.append(&mut topics);
+        let topics = pinned;
         let mut next = None;
+        if self.ids.is_none() && last.is_none() {
+            // No chronological anchor: never claim a truncated pin-only
+            // first page or a repeated offset is a complete result.
+            if self.cursor.is_some_and(|c| ids.contains(&c[2]))
+                || (self.cursor.is_none() && has_pins && raw.count > topics.len() as i32)
+            {
+                return Err("topics_not_advancing");
+            }
+        }
         if self.ids.is_none()
             && let Some((created, top, id)) = last
         {
-            // A repeated page can appear to exhaust count if counted twice.
-            if self.cursor.is_some_and(|c| c[1] == top && c[2] == id) {
-                return Err("topics_not_advancing");
-            }
             let seen = self
                 .cursor
                 .map_or(0, |c| c[3])
                 .checked_add(topics.len() as i32)
                 .ok_or("invalid_topic_cursor")?;
-            if raw.count > seen {
+            // The count can exclude General or pinned topics. A filled window
+            // or a continuation may still have a successor at the count boundary.
+            if raw.count > seen
+                || has_pins
+                || ids.contains(&1)
+                || self.cursor.is_some()
+                || topics.len() >= FETCH_SIZE as usize
+            {
                 let date = if raw.order_by_create_date {
                     created
                 } else {
@@ -130,25 +174,44 @@ impl Account<'_> {
             return Err("not_forum");
         }
         let peer = d.reference.into();
-        let e::messages::ForumTopics::Topics(raw) = if let Some(ids) = &page.ids {
+        if let Some(ids) = &page.ids {
             let req = rpc::GetForumTopicsById {
                 peer,
                 topics: ids.clone(),
             };
-            self.read(|| self.client.invoke(&req)).await?
-        } else {
-            let [offset_date, offset_id, offset_topic, _] = page.cursor.unwrap_or_default();
-            let req = rpc::GetForumTopics {
-                peer,
+            let e::messages::ForumTopics::Topics(raw) =
+                self.read(|| self.client.invoke(&req)).await?;
+            return page.page(d.reference.id, raw);
+        }
+
+        let fetch = |cursor: Option<Cursor>| {
+            let [offset_date, offset_id, offset_topic, _] = cursor.unwrap_or_default();
+            rpc::GetForumTopics {
+                peer: peer.clone(),
                 q: (!page.query.is_empty()).then(|| page.query.clone()),
                 offset_date,
                 offset_id,
                 offset_topic,
-                limit: page.limit as i32,
-            };
-            self.read(|| self.client.invoke(&req)).await?
+                limit: FETCH_SIZE,
+            }
         };
-        page.page(d.reference.id, raw)
+        let req = fetch(page.cursor);
+        let e::messages::ForumTopics::Topics(raw) = self.read(|| self.client.invoke(&req)).await?;
+        let count = raw.count;
+        let mut result = page.page(d.reference.id, raw)?;
+        if let Some(cursor) = result.next
+            && cursor[3] >= count
+        {
+            // Only probe an ambiguous boundary. A count excluding pins must
+            // neither truncate the list nor leave a spurious empty next page.
+            let req = fetch(Some(cursor));
+            let e::messages::ForumTopics::Topics(probe) =
+                self.read(|| self.client.invoke(&req)).await?;
+            if !page.has_successor(&probe, cursor) {
+                result.next = None;
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -220,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn short_pages_follow_creation_or_top_message_date_and_stop_at_count() {
+    fn short_pages_follow_creation_or_top_message_date_across_count_boundary() {
         let peer = PeerId::from(channel(42));
         let mut req = request();
         let mut raw = answer(1);
@@ -233,7 +296,22 @@ mod tests {
             })
         );
         req.cursor = page.next;
-        assert_eq!(req.page(peer, answer(57)).unwrap().next, None);
+        assert_eq!(
+            req.page(peer, answer(57)).unwrap().next,
+            Some([123, 99, 57, 2])
+        );
+        assert_eq!(
+            req.page(
+                peer,
+                ForumTopics {
+                    topics: vec![],
+                    ..answer(57)
+                }
+            )
+            .unwrap()
+            .next,
+            None
+        );
         req.cursor = None;
         raw.order_by_create_date = false;
         let service = |chat| {
@@ -266,6 +344,85 @@ mod tests {
         assert_eq!(next, Some([456, 99, 1, 1]));
         req.cursor = next;
         assert_eq!(req.page(peer, raw).unwrap_err(), "topics_not_advancing");
+    }
+
+    #[test]
+    fn pins_do_not_hide_another_page_or_become_the_cursor() {
+        let peer = PeerId::from(channel(42));
+        let mut req = request();
+        req.limit = 1;
+        let mut raw = answer(42);
+        let mut pin = answer(1).topics.pop().unwrap();
+        if let e::ForumTopic::Topic(topic) = &mut pin {
+            topic.pinned = true;
+        }
+        raw.topics.push(pin.clone());
+        let first = req.page(peer, raw).unwrap();
+        assert_eq!(
+            first.topics.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 42]
+        );
+        assert_eq!(first.next, Some([123, 99, 42, 2]));
+        req.cursor = first.next;
+        let mut raw = answer(57);
+        raw.topics.insert(0, pin.clone());
+        let second = req.page(peer, raw).unwrap();
+        assert_eq!(second.topics.len(), 1);
+        assert_eq!(second.topics[0].id, 57);
+        assert_eq!(second.next, Some([123, 99, 57, 3]));
+        let only_pin = req
+            .page(
+                peer,
+                ForumTopics {
+                    topics: vec![pin],
+                    ..answer(1)
+                },
+            )
+            .unwrap();
+        assert!(only_pin.topics.is_empty());
+        assert!(only_pin.next.is_none());
+    }
+
+    #[test]
+    fn general_and_overlapping_windows_probe_and_advance_consistently() {
+        let peer = PeerId::from(channel(42));
+        for query in ["", "资料"] {
+            let mut req = request();
+            req.query = query.into();
+            let mut first = answer(1);
+            first.topics.extend(answer(42).topics);
+            let cursor = req.page(peer, first).unwrap().next.unwrap();
+            assert_eq!(cursor, [123, 99, 42, 2]);
+            req.cursor = Some(cursor);
+            assert!(!req.has_successor(&answer(42), cursor));
+            for order in [[42, 57], [57, 42]] {
+                let mut raw = answer(order[0]);
+                raw.topics.extend(answer(order[1]).topics);
+                assert!(req.has_successor(&raw, cursor));
+                let next = req.page(peer, raw).unwrap();
+                assert_eq!(next.topics.len(), 1);
+                assert_eq!(next.topics[0].id, 57);
+                assert_eq!(next.next, Some([123, 99, 57, 3]));
+            }
+        }
+    }
+
+    #[test]
+    fn only_pins_cannot_silently_end_an_incomplete_first_window() {
+        let peer = PeerId::from(channel(42));
+        let req = request();
+        let mut raw = answer(3);
+        if let e::ForumTopic::Topic(t) = &mut raw.topics[0] {
+            t.pinned = true;
+        }
+        assert_eq!(
+            req.page(peer, raw.clone()).unwrap_err(),
+            "topics_not_advancing"
+        );
+        raw.count = 1;
+        let complete = req.page(peer, raw).unwrap();
+        assert_eq!(complete.topics.len(), 1);
+        assert!(complete.next.is_none());
     }
 
     #[test]

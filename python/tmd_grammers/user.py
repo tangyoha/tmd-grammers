@@ -6,7 +6,8 @@ import ipaddress
 import os
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from uuid import uuid4
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -268,6 +269,7 @@ class UserClient:
         self._start_timeout = start_timeout
         self._life = asyncio.Lock()
         self._queries = asyncio.Semaphore(4)
+        self._topic_windows = OrderedDict()
         self._slots = 4 if schedule == "priority" else 1
         self._outputs = set()
         self._waiting = {}
@@ -369,6 +371,7 @@ class UserClient:
 
     async def close(self):
         self._closed.set()
+        self._topic_windows.clear()
         self._wake_transfers()
         if self._starting and not self._starting.done():
             self._starting.cancel()
@@ -514,10 +517,26 @@ class UserClient:
     async def resolve_chat(self, chat, *, linked=False):
         return await self._query("resolve_chat", peer=peer(chat), linked=linked)
 
+    def _topic_slice(self, key, query, limit, rows, after, token=None, start=0):
+        """Split one bounded Telegram window without re-fetching its pinned topics."""
+        stop = min(start + limit, len(rows))
+        # Scope even a window boundary to this client, peer and query. Keep
+        # the native offset private until the caller consumes the last row.
+        following = None
+        if stop < len(rows) or after is not None:
+            if token is None:
+                token = uuid4().hex
+                self._topic_windows[token] = (key, query, rows, after)
+                if len(self._topic_windows) > 64:
+                    self._topic_windows.popitem(last=False)
+            following = f"w:{token}:{stop}"
+        return {"topics": [row.copy() for row in rows[start:stop]], "next": following}
+
     async def forum_topics(self, chat, *, ids=None, cursor=None, limit=100, query=""):
         """Read one page of forum titles or look up 1–100 topic IDs.
 
-        Pass the returned next cursor with the same chat and query until None.
+        Pass next back to the same client, chat and query until None. Cursors
+        are opaque. Restart the query if a window was evicted or the client closed.
         ID lookup omits deleted topics and never returns a cursor.
         """
         if (
@@ -528,6 +547,27 @@ class UserClient:
             or re.search(r"[\x00-\x1f\x7f-\x9f]", query)
         ):
             raise ValueError("invalid_topic_page")
+        if self._closed.is_set():
+            raise UserError("closed")
+        key = peer(chat)
+        if isinstance(cursor, str) and cursor.startswith("w:"):
+            if ids is not None:
+                raise ValueError("invalid_topic_ids")
+            match = re.fullmatch(r"w:([a-f0-9]{32}):([1-9][0-9]?|100)", cursor)
+            if not match:
+                raise ValueError("invalid_topic_cursor")
+            token, index = match.groups()
+            window = self._topic_windows.get(token)
+            if not window or window[:2] != (key, query):
+                raise ValueError("invalid_topic_cursor")
+            _, _, rows, after = window
+            start = int(index)
+            if start > len(rows) or (start == len(rows) and after is None):
+                raise ValueError("invalid_topic_cursor")
+            self._topic_windows.move_to_end(token)
+            if start < len(rows):
+                return self._topic_slice(key, query, limit, rows, after, token, start)
+            cursor = after
         offset = _topic_cursor(cursor)
         if ids is not None:
             if (
@@ -539,10 +579,15 @@ class UserClient:
             ids = list(dict.fromkeys(_positive(i) for i in ids))
         result = await self._query(
             "forum_topics",
-            peer=peer(chat),
+            peer=key,
             page=dict(ids=ids, cursor=offset, limit=limit, query=query),
         )
-        return _topic_page(result, ids, offset)
+        if self._closed.is_set():
+            raise UserError("closed")
+        response = _topic_page(result, ids, offset)
+        if ids is not None:
+            return response
+        return self._topic_slice(key, query, limit, response["topics"], response["next"])
 
     async def messages(self, chat, ids):
         ids = [_positive(i) for i in ids]

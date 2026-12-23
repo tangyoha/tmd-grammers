@@ -142,7 +142,7 @@ Linux 挂载不支持独占改名时，下载文件和回执可通过同目录�
 
 ### 论坛话题
 
-0.7.1 新增 `UserClient.forum_topics`，可分页查询论坛群的话题编号和标题。每页请求 1–100 项，Telegram 可能返回更少。下一页沿用同一个群和关键词，直到 `next` 为 `None`。
+0.7.1 新增 `UserClient.forum_topics`，可分页查询论坛群的话题编号和标题。每页设置的上限为 1–100 项。SDK 会拆分包含额外置顶话题的批次。即使某一页不足上限，也请沿用同一个客户端、群和关键词，将 `next` 原样传回，直到它为 `None`。游标过期后从第一页重新查询。
 
 ```python
 page = await user.forum_topics(chat_id, query="资料", limit=25)
