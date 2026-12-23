@@ -47,11 +47,11 @@
 3. 激活虚拟环境，运行以下命令。
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.0
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.1
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-确认 PyPI 已有 `0.7.0` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
+确认 PyPI 已有 `0.7.1` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
 
 ## 配置
 
@@ -141,6 +141,19 @@ Linux 挂载不支持独占改名时，下载文件和回执可通过同目录�
 0.6.1 上传后清理要求已确认投递、SHA-256 一致、原文件身份凭证（`.owner`）匹配。缺凭证、换成同内容新文件或上传路径发生变化时均保留文件。旧版下载仍可凭原摘要校验复用。仅当其余载荷完全一致时，已确认上传才允许换路径复用回执。请保留账本。旧记录改名后无法匹配时，应先恢复原路径。
 
 ### 论坛话题
+
+0.7.1 新增 `UserClient.forum_topics`，可分页查询论坛群的话题编号和标题。每页请求 1–100 项，Telegram 可能返回更少。下一页沿用同一个群和关键词，直到 `next` 为 `None`。
+
+```python
+page = await user.forum_topics(chat_id, query="资料", limit=25)
+if page["next"] is not None:
+    page = await user.forum_topics(chat_id, query="资料", limit=25, cursor=page["next"])
+
+selected = await user.forum_topics(chat_id, ids=[1, 42])
+titles = {item["id"]: item["title"] for item in selected["topics"]}
+```
+
+按编号查询时一次最多传入 100 个正整数，不能同时传关键词或游标。已删除的话题会略过，缺失标题返回空字符串。话题可同名、可改名，归档时建议用群 ID 和话题 ID 一起标识。
 
 消息包含布尔字段 `topic_created`。话题创建事件以自身消息 ID 作为 `topic_id`。其他论坛消息返回实际话题号，General 为 `1`。非论坛消息没有默认话题。跨群引用缺少可信根消息时不推断话题。服务消息只参与定位。
 

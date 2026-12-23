@@ -418,6 +418,41 @@ class UserPipeTests(CheckedLoop):
             async for _ in client.history(11, cursor=3):
                 self.fail("empty history")
 
+    async def test_forum_topic_short_pages_and_deleted_ids_through_ipc(self):
+        client = self.client("normal")
+        chat = -1000000000042
+        first = await client.forum_topics(chat, limit=25, query="资料")
+        self.assertEqual(first["topics"], [{"id": 42, "title": "资料"}])
+        self.assertIsInstance(first["next"], str)
+        last = await client.forum_topics(chat, limit=25, query="资料", cursor=first["next"])
+        self.assertEqual(last, {"topics": [{"id": 7, "title": "旧资料"}], "next": None})
+        batch = await client.forum_topics(chat, ids=[1, 7, 1])
+        self.assertEqual(batch, {"topics": [{"id": 1, "title": "General"}], "next": None})
+
+    async def test_reject_invalid_forum_ranges_and_unrequested_metadata(self):
+        client = self.client("normal")
+        for options in [
+            dict(ids=[]), dict(ids=[0]), dict(ids=[True]), dict(ids=list(range(1, 102))),
+            dict(ids=[1], query="test"), dict(ids=[1], cursor="1:1:1:1"), dict(cursor=""),
+            dict(cursor="1:2:3:0"), dict(cursor="1:2:3:2147483648"), dict(cursor="1:2:3"),
+            dict(query="x" * 257), dict(query="\n"), dict(limit=0), dict(limit=101),
+        ]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                await client.forum_topics(11, **options)
+        self.assertFalse(self.log.exists())
+        row = {"id": 1, "title": "General"}
+        for data in [
+            {"topics": [row], "next": [1, 2, 1, 1]},
+            {"topics": [row, row], "next": None},
+            {"topics": [dict(row, id=2)], "next": None},
+            {"topics": [dict(row, peer=11)], "next": None},
+        ]:
+            with patch.object(client, "_query", return_value=data), self.assertRaises(UserError):
+                await client.forum_topics(11, ids=[1])
+        with patch.object(client, "_query", return_value={"topics": [row], "next": [1, 2, 1, 2]}):
+            with self.assertRaisesRegex(UserError, "invalid_topic_cursor"):
+                await client.forum_topics(11, cursor="1:2:1:1")
+
     async def test_query_and_stop_while_a_file_is_active(self):
         client = self.client("cancel")
         stop = asyncio.Event()

@@ -162,6 +162,55 @@ def _positive(value):
     return value
 
 
+def _topic_cursor(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[1-9][0-9]{0,9}(?::[1-9][0-9]{0,9}){3}", value
+    ):
+        raise ValueError("invalid_topic_cursor")
+    fields = [int(n) for n in value.split(":")]
+    if max(fields) >= 2**31:
+        raise ValueError("invalid_topic_cursor")
+    return fields
+
+
+def _topic_page(data, ids, cursor):
+    if not isinstance(data, dict) or set(data) != {"topics", "next"}:
+        raise UserError("invalid_topic_page")
+    rows = data["topics"]
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise UserError("invalid_topic_page")
+    seen = set()
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"id", "title"}
+            or type(row["id"]) is not int
+            or not 0 < row["id"] < 2**31
+            or row["id"] in seen
+            or (ids is not None and row["id"] not in ids)
+            or not isinstance(row["title"], str)
+        ):
+            raise UserError("invalid_forum_topic")
+        seen.add(row["id"])
+    offset = data["next"]
+    if offset is not None:
+        if (
+            ids is not None
+            or not rows
+            or not isinstance(offset, list)
+            or len(offset) != 4
+            or not all(type(n) is int and 0 < n < 2**31 for n in offset)
+            or offset[2] != rows[-1]["id"]
+            or offset[3] != (cursor[3] if cursor else 0) + len(rows)
+            or (cursor and offset[:3] == cursor[:3])
+        ):
+            raise UserError("invalid_topic_cursor")
+        offset = ":".join(map(str, offset))
+    return {"topics": rows, "next": offset}
+
+
 class UserClient:
     """Create in the application loop. Startup never asks for a second login."""
 
@@ -464,6 +513,36 @@ class UserClient:
 
     async def resolve_chat(self, chat, *, linked=False):
         return await self._query("resolve_chat", peer=peer(chat), linked=linked)
+
+    async def forum_topics(self, chat, *, ids=None, cursor=None, limit=100, query=""):
+        """Read one page of forum titles or look up 1–100 topic IDs.
+
+        Pass the returned next cursor with the same chat and query until None.
+        ID lookup omits deleted topics and never returns a cursor.
+        """
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= 100
+            or not isinstance(query, str)
+            or len(query) > 256
+            or re.search(r"[\x00-\x1f\x7f-\x9f]", query)
+        ):
+            raise ValueError("invalid_topic_page")
+        offset = _topic_cursor(cursor)
+        if ids is not None:
+            if (
+                offset or query
+                or not isinstance(ids, (list, tuple, set, frozenset))
+                or not 1 <= len(ids) <= 100
+            ):
+                raise ValueError("invalid_topic_ids")
+            ids = list(dict.fromkeys(_positive(i) for i in ids))
+        result = await self._query(
+            "forum_topics",
+            peer=peer(chat),
+            page=dict(ids=ids, cursor=offset, limit=limit, query=query),
+        )
+        return _topic_page(result, ids, offset)
 
     async def messages(self, chat, ids):
         ids = [_positive(i) for i in ids]

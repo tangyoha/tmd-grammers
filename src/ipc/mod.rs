@@ -13,7 +13,7 @@ use futures_util::{StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
-use tdl_rust::user::{Account, History};
+use tdl_rust::user::{Account, History, TopicRequest};
 use tokio::sync::oneshot;
 pub(crate) use wire::Setup;
 pub(super) use wire::handshake;
@@ -34,6 +34,10 @@ enum Query {
     History {
         peer: String,
         page: History,
+    },
+    ForumTopics {
+        peer: String,
+        page: TopicRequest,
     },
     Album {
         peer: String,
@@ -104,6 +108,7 @@ impl Service<'_> {
                 json!(user.messages(&d, &ids).await?)
             }
             Query::History { peer, page } => json!(user.history(&peer, page).await?),
+            Query::ForumTopics { peer, page } => json!(user.forum_topics(&peer, page).await?),
             Query::Album { peer, message_id } => json!(user.album(&peer, message_id).await?),
             Query::Discussion { peer, message_id } => {
                 json!(user.discussion(&peer, message_id).await?)
@@ -313,6 +318,17 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forum_topics_is_advertised_as_a_read_query() {
+        let wire = json!({"op":"read", "args":{
+            "method":"forum_topics","peer":"-1000000000042",
+            "page":{"ids":null,"cursor":null,"limit":50,"query":"书籍"}
+        }});
+        let cmd = serde_json::from_value::<Command>(wire).unwrap();
+        assert!(matches!(cmd, Command::Read(Query::ForumTopics { .. })));
+        assert!(wire::CAPS.contains(&"forum_topics"));
+    }
+
     #[tokio::test]
     async fn desktop_admission_is_bounded_and_status_tracks_cancelled_until_terminal() {
         let mut a = Activity {

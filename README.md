@@ -47,11 +47,11 @@ Use CPython **3.11–3.15** in a virtual environment. Choose the wheel for your 
 3. Activate your virtual environment and run the following commands.
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.0
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.1
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-Once `0.7.0` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
+Once `0.7.1` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
 
 ## Configuration
 
@@ -141,6 +141,19 @@ On Linux, if exclusive rename is unsupported, download destinations and receipts
 In 0.6.1, cleanup after an upload requires a confirmed delivery and a matching local file identity proof (`.owner`) in addition to the original SHA-256. A missing proof, an identical replacement file, or a changed upload path keeps the file. Legacy downloads can still be verified without the new proof. Only a confirmed upload can reuse a receipt after a path change, and all other payload fields must match. Preserve the journal. If a legacy entry cannot be matched after a rename, first restore the original path.
 
 ### Forum topics
+
+In 0.7.1, `UserClient.forum_topics` returns one page of forum topic IDs and titles. Use the same chat and search query for each page. Stop when `next` is `None`, even if earlier pages were shorter than the requested limit of 1–100.
+
+```python
+page = await user.forum_topics(chat_id, query="Python", limit=25)
+if page["next"] is not None:
+    page = await user.forum_topics(chat_id, query="Python", limit=25, cursor=page["next"])
+
+selected = await user.forum_topics(chat_id, ids=[1, 42])
+titles = {item["id"]: item["title"] for item in selected["topics"]}
+```
+
+The ID lookup accepts up to 100 positive IDs without a query or cursor. It omits deleted topics. A missing title is an empty string. For stable archive paths, use the chat ID and topic ID together. Titles may change or repeat.
 
 Messages include `topic_created`. A topic creation event uses its own message ID as `topic_id`. Other forum messages carry their actual topic ID, including `1` for General. Non-forum messages get no default topic. Cross-chat replies need a trusted topic root. Service messages only help locate the topic.
 
