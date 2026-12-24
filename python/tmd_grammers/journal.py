@@ -317,6 +317,20 @@ class Journal:
             )
         return key, body, None
 
+    def delivery_states(self, source, target, ids, *, topic=None, reply=None):
+        """Map known source IDs to (state, members of that operation). Read only."""
+        found = {}
+        for mid in ids:
+            for key, state in self.db.execute(
+                "SELECT d.operation,d.state FROM members m JOIN deliveries d "
+                "ON d.operation=m.operation WHERE m.source_id=? AND d.source=? AND d.target=? "
+                # A legacy explicit General destination (1) aliases NULL.
+                "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) AND d.reply IS ?",
+                (mid, str(source), str(target), topic, topic, reply),
+            ).fetchall():
+                found[mid] = state, frozenset(r[0] for r in self._members(key))
+        return found
+
     def _record(self, key, state, ids, reason):
         rows = self._members(key)
         if not rows or not _valid_ids(ids, len(rows)):

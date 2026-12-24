@@ -418,6 +418,25 @@ class UserPipeTests(CheckedLoop):
             async for _ in client.history(11, cursor=3):
                 self.fail("empty history")
 
+    async def test_history_observer_gets_each_verified_page_before_its_rows(self):
+        client = self.client("normal")
+        pages = [
+            {"items": [{"id": 3}, {"id": 5}], "next_cursor": 6},
+            {"items": [{"id": 9}], "next_cursor": None},
+        ]
+        events = []
+        with patch.object(client, "_query", side_effect=pages):
+            async for row in client.history(11, cursor=3, observe=lambda rows: events.append([r["id"] for r in rows])):
+                events.append(row["id"])
+        self.assertEqual(events, [[3, 5], 3, 5, [9], 9])
+        events.clear()
+        broken = {"items": [{"id": 5}, {"id": 3}], "next_cursor": None}
+        with patch.object(client, "_query", return_value=broken):
+            with self.assertRaisesRegex(UserError, "history_not_advancing"):
+                async for _ in client.history(11, cursor=3, observe=events.append):
+                    self.fail("unverified row")
+        self.assertEqual(events, [])
+
     async def test_forum_topic_short_pages_and_deleted_ids_through_ipc(self):
         client = self.client("normal")
         chat = -1000000000042

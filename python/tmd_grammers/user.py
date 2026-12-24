@@ -619,8 +619,12 @@ class UserClient:
             await fetch(unique[start : start + 32])
         return [result[i] for i in ids]
 
-    async def history(self, chat, *, cursor=0, end=0, ascending=True, limit=0):
-        """The ascending cursor and end are inclusive. Descending cursor is exclusive."""
+    async def history(self, chat, *, cursor=0, end=0, ascending=True, limit=0, observe=None):
+        """The ascending cursor and end are inclusive. Descending cursor is exclusive.
+
+        observe receives every verified page as a list before its first row is
+        yielded, so a caller can save what Telegram returned before acting on it.
+        """
         if (
             not all(type(v) is int and 0 <= v < 2**31 for v in (cursor, end, limit))
             or type(ascending) is not bool
@@ -653,6 +657,9 @@ class UserClient:
                 ):
                     raise UserError("history_not_advancing")
                 previous = mid
+            if observe is not None:
+                observe(page["items"])
+            for row in page["items"]:
                 remaining -= 1
                 yield row
             following = page["next_cursor"]

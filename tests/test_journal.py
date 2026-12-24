@@ -259,6 +259,17 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(key, key2)
         self.assertEqual(rearmed["members"][0]["random_id"], old_random)
 
+    def test_delivery_states_report_each_member_with_its_operation(self):
+        body = payload()
+        body["members"] = [member(8, "7"), member(9, "7")]
+        key, _, _ = self.journal.begin(body)
+        states = lambda *ids, **kw: self.journal.delivery_states(41, 93, ids, **kw)
+        self.assertEqual(states(8, 10), {8: ("pending", frozenset({8, 9}))})
+        self.journal.finish(key, [81, 82])
+        self.assertEqual(states(9), {9: ("confirmed", frozenset({8, 9}))})
+        self.assertEqual(states(9, topic=5), {})
+        self.assertEqual(self.journal.delivery_states(41, 94, [9]), {})
+
     def test_lease_separates_a_crash_from_a_live_sender(self):
         key, _, _ = self.journal.begin(payload())
         self.journal.bind(41)
