@@ -61,6 +61,32 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Traceback", err.getvalue())
         self.assertEqual(next(self.journal.unresolved())["state"], "pending")
 
+    def test_a_request_proven_undelivered_can_be_replaced_by_a_changed_album(self):
+        first = dict(payload(), members=[member(8, "7"), member(9, "7")])
+        key, body, _ = self.journal.begin(first)
+        random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
+        grown = dict(payload(), members=[member(i, "7") for i in (8, 9, 10)])
+        # Pending or unknown: some of it may have arrived, so nothing may overlap.
+        for settle in (lambda: None, lambda: self.journal.finish(key)):
+            settle()
+            with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+                self.journal.begin(grown)
+        self.journal.reconcile(key, verified_absent=True)
+        new, body, _ = self.journal.begin(grown)
+        self.assertNotEqual(new, key)
+        # Telegram can still recognize a message if the verification was wrong.
+        self.assertEqual({m["message_id"]: m["random_id"] for m in body["members"][:2]}, random_ids)
+        self.assertEqual([item["operation"] for item in self.journal.unresolved()], [new])
+
+    def test_a_replacement_never_drops_a_request_that_overlaps_a_confirmed_one(self):
+        ready, _, _ = self.journal.begin(dict(payload(), members=[member(8, "7")]))
+        self.journal.finish(ready, retryable=True)
+        sent, _, _ = self.journal.begin(dict(payload(), members=[member(9, "7")]))
+        self.journal.finish(sent, [61])
+        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+            self.journal.begin(dict(payload(), members=[member(8, "7"), member(9, "7")]))
+        self.assertEqual([item["operation"] for item in self.journal.unresolved()], [ready])
+
     def client(self, mode):
         client = UserClient(self.root, user_id=41)
         client._command = (

@@ -180,6 +180,36 @@ class Journal:
             (operation, _digest(payload)),
         ).fetchone() is not None
 
+    def _release(self, key, fingerprint, payload, source_ids):
+        """Withdraw requests proven never delivered, so that a changed album can replace them.
+
+        Each message keeps its random ID. If that proof was wrong, Telegram
+        still recognizes the repeated message.
+        """
+        kept = {}
+        for message_id in source_ids:
+            for old, digest in self.db.execute(
+                "SELECT d.operation,d.fingerprint FROM members m JOIN deliveries d "
+                "ON d.operation=m.operation WHERE m.source_id=? AND d.source=? AND d.target=? "
+                "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) AND d.reply IS ? "
+                "AND d.state='ready'",
+                (
+                    message_id, payload["source"], payload["target"],
+                    payload.get("topic"), payload.get("topic"), payload.get("reply"),
+                ),
+            ).fetchall():
+                rows = self._members(old)
+                if (old, digest) == (key, fingerprint) or any(r[2] is not None for r in rows):
+                    continue
+                if self.db.execute(
+                    "SELECT 1 FROM receipt_evidence WHERE operation=?", (old,)
+                ).fetchone():
+                    continue
+                kept.update((r[0], r[1]) for r in rows)
+                for table in ("upload_fingerprints", "members", "deliveries"):
+                    self.db.execute(f"DELETE FROM {table} WHERE operation=?", (old,))
+        return kept
+
     def begin(self, payload):
         account = self.account
         if account is None or not self._bound:
@@ -231,6 +261,7 @@ class Journal:
         upload = _upload_fingerprint(payload)
         now = int(time.time())
         with self.transaction():
+            kept = self._release(key, fingerprint, payload, source_ids)
             row = self.db.execute(
                 "SELECT fingerprint,state,reason FROM deliveries WHERE operation=?",
                 (key,),
@@ -306,7 +337,8 @@ class Journal:
                             key,
                             index,
                             m["message_id"],
-                            str(secrets.randbelow(2**63 - 1) + 1),
+                            kept.get(m["message_id"])
+                            or str(secrets.randbelow(2**63 - 1) + 1),
                         ),
                     )
                 stored = self._members(key)
