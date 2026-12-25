@@ -426,15 +426,18 @@ class UserPipeTests(CheckedLoop):
         ]
         events = []
         with patch.object(client, "_query", side_effect=pages):
-            async for row in client.history(11, cursor=3, observe=lambda rows: events.append([r["id"] for r in rows])):
+            async for row in client.history(11, cursor=3, observe=lambda rows, following: events.append(([r["id"] for r in rows], following))):
                 events.append(row["id"])
-        self.assertEqual(events, [[3, 5], 3, 5, [9], 9])
+        self.assertEqual(events, [([3, 5], 6), 3, 5, ([9], None), 9])
         events.clear()
-        broken = {"items": [{"id": 5}, {"id": 3}], "next_cursor": None}
-        with patch.object(client, "_query", return_value=broken):
-            with self.assertRaisesRegex(UserError, "history_not_advancing"):
-                async for _ in client.history(11, cursor=3, observe=events.append):
-                    self.fail("unverified row")
+        for broken in (
+            {"items": [{"id": 5}, {"id": 3}], "next_cursor": None},
+            {"items": [{"id": 5}], "next_cursor": 5},
+        ):
+            with patch.object(client, "_query", return_value=broken):
+                with self.assertRaisesRegex(UserError, "history_not_advancing"):
+                    async for _ in client.history(11, cursor=3, observe=lambda *page: events.append(page)):
+                        self.fail("unverified row")
         self.assertEqual(events, [])
 
     async def test_forum_topic_short_pages_and_deleted_ids_through_ipc(self):

@@ -622,8 +622,8 @@ class UserClient:
     async def history(self, chat, *, cursor=0, end=0, ascending=True, limit=0, observe=None):
         """The ascending cursor and end are inclusive. Descending cursor is exclusive.
 
-        observe receives every verified page as a list before its first row is
-        yielded, so a caller can save what Telegram returned before acting on it.
+        observe(rows, next_cursor) receives every verified page before its first
+        row is yielded, so a caller can save it together with its position.
         """
         if (
             not all(type(v) is int and 0 <= v < 2**31 for v in (cursor, end, limit))
@@ -657,15 +657,8 @@ class UserClient:
                 ):
                     raise UserError("history_not_advancing")
                 previous = mid
-            if observe is not None:
-                observe(page["items"])
-            for row in page["items"]:
-                remaining -= 1
-                yield row
             following = page["next_cursor"]
-            if following is None:
-                return
-            if (
+            if following is not None and (
                 type(following) is not int
                 or not 0 < following < 2**31
                 or (ascending and (following <= cursor or following <= previous))
@@ -675,6 +668,13 @@ class UserClient:
                 )
             ):
                 raise UserError("history_not_advancing")
+            if observe is not None:
+                observe(page["items"], following)
+            for row in page["items"]:
+                remaining -= 1
+                yield row
+            if following is None:
+                return
             cursor = following
 
     async def album(self, chat, message_id):
@@ -847,8 +847,13 @@ class UserClient:
         progress=None,
         cancelled=None,
         cleanup=False,
+        retry=False,
     ):
-        """Persist before dispatch. An ambiguous write is never repeated automatically."""
+        """Persist before dispatch. An ambiguous write is never repeated automatically.
+
+        retry=True lets the caller send members without a receipt again, under
+        their first random IDs. The caller limits how often it does so.
+        """
         source = str(decimal(peer(source)))
         target = str(decimal(peer(target)))
         if mode not in ("copy", "forward", "upload") or not isinstance(members, list):
@@ -878,7 +883,7 @@ class UserClient:
                 raise UserError("account_mismatch")
             if cancelled and cancelled():
                 raise DownloadCancelled("cancelled")
-            key, body, ids = journal.begin(payload)
+            key, body, ids = journal.begin(payload, retry=retry)
             if body is not None:
                 # A source constraint guards the RPC, not the user's delivery
                 # intent. Preserve fingerprints and random IDs from prior runs.

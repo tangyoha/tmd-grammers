@@ -61,54 +61,55 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Traceback", err.getvalue())
         self.assertEqual(next(self.journal.unresolved())["state"], "pending")
 
-    def test_a_request_proven_undelivered_can_be_replaced_by_a_changed_album(self):
-        first = dict(payload(), members=[member(8, "7"), member(9, "7")])
-        key, body, _ = self.journal.begin(first)
-        random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
-        grown = dict(payload(), members=[member(i, "7") for i in (8, 9, 10)])
-        # Pending or unknown: some of it may have arrived, so nothing may overlap.
-        for settle in (lambda: None, lambda: self.journal.finish(key)):
-            settle()
-            with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-                self.journal.begin(grown)
-        self.journal.reconcile(key, verified_absent=True)
-        new, body, _ = self.journal.begin(grown)
-        self.assertNotEqual(new, key)
-        # Telegram can still recognize a message if the verification was wrong.
-        self.assertEqual({m["message_id"]: m["random_id"] for m in body["members"][:2]}, random_ids)
-        self.assertEqual([item["operation"] for item in self.journal.unresolved()], [new])
+    def album(self, *ids, group="7", **extra):
+        return dict(payload(), members=[dict(member(i, group), **extra) for i in ids])
 
-    def test_a_replacement_never_drops_a_request_that_overlaps_a_confirmed_one(self):
-        ready, _, _ = self.journal.begin(dict(payload(), members=[member(8, "7")]))
-        self.journal.finish(ready, retryable=True)
-        sent, _, _ = self.journal.begin(dict(payload(), members=[member(9, "7")]))
-        self.journal.finish(sent, [61])
-        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-            self.journal.begin(dict(payload(), members=[member(8, "7"), member(9, "7")]))
-        self.assertEqual([item["operation"] for item in self.journal.unresolved()], [ready])
+    def test_a_retry_replaces_unconfirmed_requests_and_keeps_every_random_id(self):
+        for settle in (dict(), dict(rejected=True), dict(retryable=True), dict(ids=[17])):
+            with self.subTest(settle):
+                base = 100 * (1 + len(list(self.journal.unresolved())))
+                first = self.album(base, base + 1)
+                key, body, _ = self.journal.begin(first)
+                random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
+                self.journal.finish(key, **settle)
+                changed = self.album(base, base + 1, base + 2, group="8", text="edited")
+                with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+                    self.journal.begin(changed)
+                _, body, _ = self.journal.begin(changed, retry=True)
+                self.assertEqual({m["message_id"]: m["random_id"] for m in body["members"][:2]}, random_ids)
 
-    def test_a_split_replacement_keeps_every_random_id(self):
-        first = dict(payload(), members=[member(8, "7"), member(9, "7")])
-        key, body, _ = self.journal.begin(first)
+    def test_a_split_retry_keeps_the_random_id_of_a_member_left_out(self):
+        key, body, _ = self.journal.begin(self.album(8, 9))
         random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
-        self.journal.finish(key, retryable=True)
+        self.journal.finish(key)
         for mid in (8, 9):
-            _, body, _ = self.journal.begin(dict(payload(), members=[member(mid, "7")]))
+            _, body, _ = self.journal.begin(self.album(mid), retry=True)
             self.assertEqual(body["members"][0]["random_id"], random_ids[mid])
 
-    def test_a_ready_request_with_the_same_members_still_checks_its_fingerprint(self):
-        key, _, _ = self.journal.begin(payload())
-        self.journal.finish(key, retryable=True)
+    def test_a_retry_never_repeats_a_confirmed_member(self):
+        key, _, _ = self.journal.begin(self.album(8, 9))
+        self.journal.finish(key, [81, None])
+        self.assertEqual(self.journal.member_states(41, 93, [8, 9]), {8: "confirmed", 9: "unknown"})
         with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-            self.journal.begin(dict(payload(), members=[dict(member(), text="edited")]))
-        self.assertEqual(self.journal.begin(payload())[0], key)
+            self.journal.begin(self.album(8, 10), retry=True)
+        new, _, _ = self.journal.begin(self.album(9), retry=True)
+        self.journal.finish(new, [82])
+        self.assertEqual(self.journal.member_states(41, 93, [8, 9, 10]), dict.fromkeys((8, 9), "confirmed"))
+        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+            self.journal.begin(self.album(8, 9), retry=True)
+        self.assertEqual(self.journal.begin(self.album(9), retry=True)[2], [82])
 
-    def test_a_ready_request_to_legacy_general_still_blocks_its_alias(self):
-        key, _, _ = self.journal.begin(dict(payload(), topic=2))
-        self.journal.finish(key, retryable=True)
-        self.journal.db.execute("UPDATE deliveries SET topic=1")
-        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-            self.journal.begin(payload())
+    def test_a_retry_does_not_interrupt_a_request_in_progress(self):
+        self.journal.begin(payload())
+        with self.assertRaises(SendUnknown):
+            self.journal.begin(payload(), retry=True)
+
+    async def test_deliver_repeats_an_unknown_send_only_on_request(self):
+        client = self.client("uncertain")
+        for retry, sends in ((False, 1), (False, 1), (True, 2)):
+            with self.assertRaises(SendUnknown):
+                await client.deliver(self.journal, **payload(), retry=retry)
+            self.assertEqual(self.log.read_text().splitlines().count("send"), sends)
 
     def client(self, mode):
         client = UserClient(self.root, user_id=41)
@@ -308,16 +309,14 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(key, key2)
         self.assertEqual(rearmed["members"][0]["random_id"], old_random)
 
-    def test_delivery_states_report_each_member_with_its_operation(self):
-        body = payload()
-        body["members"] = [member(8, "7"), member(9, "7")]
-        key, _, _ = self.journal.begin(body)
-        states = lambda *ids, **kw: self.journal.delivery_states(41, 93, ids, **kw)
-        self.assertEqual(states(8, 10), {8: ("pending", frozenset({8, 9}))})
-        self.journal.finish(key, [81, 82])
-        self.assertEqual(states(9), {9: ("confirmed", frozenset({8, 9}))})
-        self.assertEqual(states(9, topic=5), {})
-        self.assertEqual(self.journal.delivery_states(41, 94, [9]), {})
+    def test_member_states_answer_for_each_member_on_this_route(self):
+        states = lambda *ids, target=93, **kw: self.journal.member_states(41, target, ids, **kw)
+        key, _, _ = self.journal.begin(self.album(8, 9))
+        self.assertEqual(states(8, 9, 10), {8: "pending", 9: "pending"})
+        self.journal.finish(key, [81, None])
+        self.assertEqual(states(8, 9), {8: "confirmed", 9: "unknown"})
+        self.assertEqual(states(8, topic=5), {})
+        self.assertEqual(states(8, target=94), {})
 
     def test_lease_separates_a_crash_from_a_live_sender(self):
         key, _, _ = self.journal.begin(payload())

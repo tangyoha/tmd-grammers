@@ -60,6 +60,11 @@ _ON_ROUTE = (
 )
 
 
+def _place(payload):
+    """The same route as a key, with an empty topic or reply as 0."""
+    return payload["source"], payload["target"], payload.get("topic") or 0, payload.get("reply") or 0
+
+
 def _on_route(payload, message_id):
     topic = payload.get("topic")
     return message_id, payload["source"], payload["target"], topic, topic, payload.get("reply")
@@ -198,45 +203,48 @@ class Journal:
             (operation, _digest(payload)),
         ).fetchone() is not None
 
-    def _release(self, key, payload, source_ids):
-        """Withdraw requests proven never delivered, so that a changed album can replace them.
+    def _withdraw(self, payload, source_ids):
+        """Let a retry replace every unconfirmed request that overlaps it.
 
-        Every member keeps its random ID, including one that the new request
-        leaves out. If the proof was wrong, Telegram still recognizes a repeat.
-        The same members, or a legacy General destination, stay for the checks
-        in begin().
+        A confirmed member keeps its receipt. The others keep their random IDs,
+        so Telegram can still recognize a repeat of a request that did arrive.
         """
-        place = (payload["source"], payload["target"], payload.get("topic") or 0, payload.get("reply") or 0)
-        for message_id in source_ids:
-            for old, in self.db.execute(
-                f"SELECT d.operation {_ON_ROUTE} AND d.state='ready' AND d.topic IS ? AND d.operation!=?",
-                (*_on_route(payload, message_id), payload.get("topic"), key),
-            ).fetchall():
-                rows = self._members(old)
-                if any(r[2] is not None for r in rows) or self.db.execute(
-                    "SELECT 1 FROM receipt_evidence WHERE operation=?", (old,)
-                ).fetchone():
-                    continue
-                for table in ("upload_fingerprints", "members", "deliveries"):
-                    self.db.execute(f"DELETE FROM {table} WHERE operation=?", (old,))
-                self.db.executemany(
-                    "INSERT INTO withdrawn VALUES(?,?,?,?,?,?)", ((*place, r[0], r[1]) for r in rows)
+        operations = {
+            row[0]
+            for message_id in source_ids
+            for row in self.db.execute(
+                f"SELECT d.operation {_ON_ROUTE} AND d.state IN ('ready','unknown','rejected')",
+                _on_route(payload, message_id),
+            )
+        }
+        for key in operations:
+            open_members = [r[:2] for r in self._members(key) if r[2] is None]
+            self.db.executemany(
+                "INSERT OR IGNORE INTO withdrawn VALUES(?,?,?,?,?,?)",
+                ((*_place(payload), *member) for member in open_members),
+            )
+            self.db.execute("DELETE FROM members WHERE operation=? AND remote_id IS NULL", (key,))
+            for table in ("receipt_evidence", "upload_fingerprints"):
+                self.db.execute(f"DELETE FROM {table} WHERE operation=?", (key,))
+            if self._members(key):
+                # The request no longer matches its first selection.
+                self.db.execute(
+                    "UPDATE deliveries SET state='confirmed',reason=NULL,fingerprint='' WHERE operation=?", (key,)
                 )
+            else:
+                self.db.execute("DELETE FROM deliveries WHERE operation=?", (key,))
 
     def _random_id(self, payload, message_id):
         """Reuse the ID of a withdrawn request, once."""
         where = "FROM withdrawn WHERE source=? AND target=? AND topic=? AND reply=? AND source_id=?"
-        place = (
-            payload["source"], payload["target"], payload.get("topic") or 0,
-            payload.get("reply") or 0, message_id,
-        )
+        place = *_place(payload), message_id
         row = self.db.execute(f"SELECT random_id {where}", place).fetchone()
         if not row:
             return str(secrets.randbelow(2**63 - 1) + 1)
         self.db.execute(f"DELETE {where}", place)
         return row[0]
 
-    def begin(self, payload):
+    def begin(self, payload, *, retry=False):
         account = self.account
         if account is None or not self._bound:
             raise UserError("account_not_bound")
@@ -287,7 +295,8 @@ class Journal:
         upload = _upload_fingerprint(payload)
         now = int(time.time())
         with self.transaction():
-            self._release(key, payload, source_ids)
+            if retry:
+                self._withdraw(payload, source_ids)
             row = self.db.execute(
                 "SELECT fingerprint,state,reason FROM deliveries WHERE operation=?",
                 (key,),
@@ -362,15 +371,21 @@ class Journal:
             )
         return key, body, None
 
-    def delivery_states(self, source, target, ids, *, topic=None, reply=None):
-        """Map known source IDs to (state, members of that operation). Read only."""
-        found = {}
+    def member_states(self, source, target, ids, *, topic=None, reply=None):
+        """Map each source ID ever submitted on this route to its own state. Read only.
+
+        A member with a receipt is confirmed, whatever happened to its album.
+        """
         route = dict(source=str(source), target=str(target), topic=topic, reply=reply)
+        found = {}
         for mid in ids:
-            for key, state in self.db.execute(
-                f"SELECT d.operation,d.state {_ON_ROUTE}", _on_route(route, mid)
-            ).fetchall():
-                found[mid] = state, frozenset(r[0] for r in self._members(key))
+            rows = self.db.execute(
+                f"SELECT d.state,m.remote_id {_ON_ROUTE}", _on_route(route, mid)
+            ).fetchall()
+            if any(remote is not None for _, remote in rows):
+                found[mid] = "confirmed"
+            elif rows:
+                found[mid] = rows[0][0]
         return found
 
     def _record(self, key, state, ids, reason):
