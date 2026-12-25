@@ -87,6 +87,29 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             self.journal.begin(dict(payload(), members=[member(8, "7"), member(9, "7")]))
         self.assertEqual([item["operation"] for item in self.journal.unresolved()], [ready])
 
+    def test_a_split_replacement_keeps_every_random_id(self):
+        first = dict(payload(), members=[member(8, "7"), member(9, "7")])
+        key, body, _ = self.journal.begin(first)
+        random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
+        self.journal.finish(key, retryable=True)
+        for mid in (8, 9):
+            _, body, _ = self.journal.begin(dict(payload(), members=[member(mid, "7")]))
+            self.assertEqual(body["members"][0]["random_id"], random_ids[mid])
+
+    def test_a_ready_request_with_the_same_members_still_checks_its_fingerprint(self):
+        key, _, _ = self.journal.begin(payload())
+        self.journal.finish(key, retryable=True)
+        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+            self.journal.begin(dict(payload(), members=[dict(member(), text="edited")]))
+        self.assertEqual(self.journal.begin(payload())[0], key)
+
+    def test_a_ready_request_to_legacy_general_still_blocks_its_alias(self):
+        key, _, _ = self.journal.begin(dict(payload(), topic=2))
+        self.journal.finish(key, retryable=True)
+        self.journal.db.execute("UPDATE deliveries SET topic=1")
+        with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
+            self.journal.begin(payload())
+
     def client(self, mode):
         client = UserClient(self.root, user_id=41)
         client._command = (

@@ -52,6 +52,19 @@ def _valid_ids(ids, n):
     ) == len(known)
 
 
+# One source message on one route. A legacy explicit General destination (1) aliases NULL.
+_ON_ROUTE = (
+    "FROM members m JOIN deliveries d ON d.operation=m.operation "
+    "WHERE m.source_id=? AND d.source=? AND d.target=? "
+    "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) AND d.reply IS ?"
+)
+
+
+def _on_route(payload, message_id):
+    topic = payload.get("topic")
+    return message_id, payload["source"], payload["target"], topic, topic, payload.get("reply")
+
+
 class Journal:
     """Keep the app's write lease across worker restarts and offline recovery."""
 
@@ -88,6 +101,11 @@ class Journal:
                 CREATE TABLE IF NOT EXISTS receipt_evidence(
                     operation TEXT NOT NULL REFERENCES deliveries(operation),
                     remote_id INTEGER NOT NULL,PRIMARY KEY(operation,remote_id));
+                CREATE TABLE IF NOT EXISTS withdrawn(
+                    source TEXT NOT NULL,target TEXT NOT NULL,
+                    topic INTEGER NOT NULL,reply INTEGER NOT NULL,source_id INTEGER NOT NULL,
+                    random_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY(source,target,topic,reply,source_id));
             """
             )
         except BaseException:
@@ -180,35 +198,43 @@ class Journal:
             (operation, _digest(payload)),
         ).fetchone() is not None
 
-    def _release(self, key, fingerprint, payload, source_ids):
+    def _release(self, key, payload, source_ids):
         """Withdraw requests proven never delivered, so that a changed album can replace them.
 
-        Each message keeps its random ID. If that proof was wrong, Telegram
-        still recognizes the repeated message.
+        Every member keeps its random ID, including one that the new request
+        leaves out. If the proof was wrong, Telegram still recognizes a repeat.
+        The same members, or a legacy General destination, stay for the checks
+        in begin().
         """
-        kept = {}
+        place = (payload["source"], payload["target"], payload.get("topic") or 0, payload.get("reply") or 0)
         for message_id in source_ids:
-            for old, digest in self.db.execute(
-                "SELECT d.operation,d.fingerprint FROM members m JOIN deliveries d "
-                "ON d.operation=m.operation WHERE m.source_id=? AND d.source=? AND d.target=? "
-                "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) AND d.reply IS ? "
-                "AND d.state='ready'",
-                (
-                    message_id, payload["source"], payload["target"],
-                    payload.get("topic"), payload.get("topic"), payload.get("reply"),
-                ),
+            for old, in self.db.execute(
+                f"SELECT d.operation {_ON_ROUTE} AND d.state='ready' AND d.topic IS ? AND d.operation!=?",
+                (*_on_route(payload, message_id), payload.get("topic"), key),
             ).fetchall():
                 rows = self._members(old)
-                if (old, digest) == (key, fingerprint) or any(r[2] is not None for r in rows):
-                    continue
-                if self.db.execute(
+                if any(r[2] is not None for r in rows) or self.db.execute(
                     "SELECT 1 FROM receipt_evidence WHERE operation=?", (old,)
                 ).fetchone():
                     continue
-                kept.update((r[0], r[1]) for r in rows)
                 for table in ("upload_fingerprints", "members", "deliveries"):
                     self.db.execute(f"DELETE FROM {table} WHERE operation=?", (old,))
-        return kept
+                self.db.executemany(
+                    "INSERT INTO withdrawn VALUES(?,?,?,?,?,?)", ((*place, r[0], r[1]) for r in rows)
+                )
+
+    def _random_id(self, payload, message_id):
+        """Reuse the ID of a withdrawn request, once."""
+        where = "FROM withdrawn WHERE source=? AND target=? AND topic=? AND reply=? AND source_id=?"
+        place = (
+            payload["source"], payload["target"], payload.get("topic") or 0,
+            payload.get("reply") or 0, message_id,
+        )
+        row = self.db.execute(f"SELECT random_id {where}", place).fetchone()
+        if not row:
+            return str(secrets.randbelow(2**63 - 1) + 1)
+        self.db.execute(f"DELETE {where}", place)
+        return row[0]
 
     def begin(self, payload):
         account = self.account
@@ -261,7 +287,7 @@ class Journal:
         upload = _upload_fingerprint(payload)
         now = int(time.time())
         with self.transaction():
-            kept = self._release(key, fingerprint, payload, source_ids)
+            self._release(key, payload, source_ids)
             row = self.db.execute(
                 "SELECT fingerprint,state,reason FROM deliveries WHERE operation=?",
                 (key,),
@@ -297,19 +323,7 @@ class Journal:
             else:
                 for message_id in source_ids:
                     overlap = self.db.execute(
-                        "SELECT 1 FROM members m JOIN deliveries d ON d.operation=m.operation "
-                        "WHERE m.source_id=? AND d.source=? AND d.target=? "
-                        # A legacy explicit General destination (1) aliases NULL.
-                        "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) "
-                        "AND d.reply IS ? LIMIT 1",
-                        (
-                            message_id,
-                            payload["source"],
-                            payload["target"],
-                            payload.get("topic"),
-                            payload.get("topic"),
-                            payload.get("reply"),
-                        ),
+                        f"SELECT 1 {_ON_ROUTE} LIMIT 1", _on_route(payload, message_id)
                     ).fetchone()
                     if overlap:
                         raise UserError("operation_payload_mismatch")
@@ -337,8 +351,7 @@ class Journal:
                             key,
                             index,
                             m["message_id"],
-                            kept.get(m["message_id"])
-                            or str(secrets.randbelow(2**63 - 1) + 1),
+                            self._random_id(payload, m["message_id"]),
                         ),
                     )
                 stored = self._members(key)
@@ -352,13 +365,10 @@ class Journal:
     def delivery_states(self, source, target, ids, *, topic=None, reply=None):
         """Map known source IDs to (state, members of that operation). Read only."""
         found = {}
+        route = dict(source=str(source), target=str(target), topic=topic, reply=reply)
         for mid in ids:
             for key, state in self.db.execute(
-                "SELECT d.operation,d.state FROM members m JOIN deliveries d "
-                "ON d.operation=m.operation WHERE m.source_id=? AND d.source=? AND d.target=? "
-                # A legacy explicit General destination (1) aliases NULL.
-                "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) AND d.reply IS ?",
-                (mid, str(source), str(target), topic, topic, reply),
+                f"SELECT d.operation,d.state {_ON_ROUTE}", _on_route(route, mid)
             ).fetchall():
                 found[mid] = state, frozenset(r[0] for r in self._members(key))
         return found
