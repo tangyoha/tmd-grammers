@@ -1,6 +1,7 @@
 //! Account-wide feedback and accounting, independent from any file or socket.
+use crate::timing::dial_budget;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -182,6 +183,15 @@ pub(crate) struct Net {
     pub stats: Metrics,
     start: Instant,
     sent: Mutex<VecDeque<Instant>>,
+    dials: Mutex<Dials>,
+}
+
+/// How long the latest connections needed, shared by every worker and key
+/// exchange. Without it each of them rediscovers a slow network by timing out.
+#[derive(Default)]
+struct Dials {
+    by_dc: HashMap<i32, Duration>,
+    last: Duration,
 }
 
 impl Net {
@@ -204,7 +214,21 @@ impl Net {
             stats: Metrics::default(),
             start: Instant::now(),
             sent: Mutex::default(),
+            dials: Mutex::default(),
         })
+    }
+    /// The wait a new connection to this DC should start with. Zero means that
+    /// nothing has connected yet.
+    pub fn dial_hint(&self, dc: i32) -> Duration {
+        let dials = self.dials.lock().unwrap();
+        let known = dials.by_dc.get(&dc).copied().unwrap_or_default();
+        known.max(dials.last)
+    }
+    pub fn dialed(&self, dc: i32, took: Duration) {
+        let budget = dial_budget(took);
+        let mut dials = self.dials.lock().unwrap();
+        dials.by_dc.insert(dc, budget);
+        dials.last = budget;
     }
     /// Milestones use one engine-relative monotonic clock. Zero means not reached.
     pub fn elapsed_ms(&self) -> u64 {
@@ -411,6 +435,20 @@ pub(crate) mod tests {
         assert_eq!(Error::rpc(420, "FLOOD_WAIT"), Error::Limit(60));
         assert_eq!(Error::rpc(303, "FILE_MIGRATE_4"), Error::Migrated(4));
         assert_eq!(Error::rpc(401, "AUTH_KEY_PERM_EMPTY"), Error::KeyExpired);
+    }
+
+    #[test]
+    fn a_slow_connection_teaches_its_dc_and_the_next_new_one() {
+        let net = test_net();
+        let secs = |dc| net.dial_hint(dc).as_secs();
+        assert_eq!((secs(4), secs(5)), (0, 0));
+        net.dialed(4, Duration::from_millis(2900));
+        assert_eq!((secs(4), secs(5)), (4, 4));
+        // A fast answer elsewhere does not erase what this DC needed.
+        net.dialed(5, Duration::from_millis(90));
+        assert_eq!((secs(4), secs(5), secs(1)), (4, 1, 1));
+        net.dialed(4, Duration::from_millis(90));
+        assert_eq!((secs(4), secs(5)), (1, 1));
     }
 
     struct Stop(std::sync::atomic::AtomicBool, tokio::sync::Notify, Instant);

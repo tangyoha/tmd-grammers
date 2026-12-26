@@ -2,7 +2,7 @@
 use crate::{Error, Result, policy::Net, tl};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use grammers_mtproto::{
-    DequeBuffer,
+    DequeBuffer, authentication as auth,
     envelope::Session,
     transport::{Abridged, Error as TransportError, Obfuscated, Transport},
 };
@@ -96,16 +96,24 @@ impl Route {
         Ok(Self { zone, endpoints })
     }
     pub async fn connect(&self, net: &Net, budget: Duration) -> Result<Wire> {
+        self.dial(net, budget, false).await
+    }
+    /// The probe also asks the first question of a key exchange, so the caller
+    /// can continue from `Wire::opening` instead of asking it again.
+    pub async fn connect_for_key(&self, net: &Net, budget: Duration) -> Result<Wire> {
+        self.dial(net, budget, true).await
+    }
+    async fn dial(&self, net: &Net, budget: Duration, for_key: bool) -> Result<Wire> {
         loop {
             net.wait().await?;
-            match self.race(net, budget).await {
+            match self.race(net, budget, for_key).await {
                 Err(Error::Paused) => continue,
                 Err(Error::ConnectTimeout) if !net.ready()? => continue,
                 result => return result,
             }
         }
     }
-    async fn race(&self, net: &Net, budget: Duration) -> Result<Wire> {
+    async fn race(&self, net: &Net, budget: Duration, for_key: bool) -> Result<Wire> {
         let mut race = FuturesUnordered::new();
         for &endpoint in &self.endpoints {
             race.push(async move {
@@ -116,13 +124,13 @@ impl Route {
                     },
                     None => ServerAddr::Tcp { address: endpoint },
                 };
-                let r = Wire::probe(&addr, self.zone, net).await;
+                let r = Wire::probe(&addr, self.zone, net, for_key).await;
                 (endpoint.is_ipv4(), r)
             });
         }
         let mut high = self.endpoints.iter().filter(|e| e.is_ipv4()).count();
-        let expiry = Instant::now() + budget;
-        let mut deadline = expiry;
+        let started = Instant::now();
+        let mut deadline = started + budget;
         let mut spare = None;
         let mut last = Error::Io;
         while !race.is_empty() {
@@ -130,6 +138,9 @@ impl Route {
                 _=sleep_until(deadline)=>{last=Error::ConnectTimeout;break}
                 Some((preferred,result))=race.next()=>{
                     high-=usize::from(preferred);
+                    if result.is_ok() && spare.is_none() {
+                        net.dialed(self.zone.id(), started.elapsed());
+                    }
                     match result {
                         Ok(w) if preferred || high==0 =>return Ok(w),
                         Ok(w) if spare.is_none()=>{
@@ -154,6 +165,8 @@ pub(crate) struct Wire {
     codec: Frame,
     received: Vec<u8>,
     pub plain_clock: Session,
+    /// The answered first step of a key exchange. See `Route::connect_for_key`.
+    pub opening: Option<(auth::Step1, tl::enums::ResPq)>,
 }
 
 pub(crate) fn decode<T: tl::Deserializable>(data: &[u8]) -> Result<T> {
@@ -177,7 +190,7 @@ fn plain_body(buf: &[u8]) -> Result<&[u8]> {
 }
 
 impl Wire {
-    async fn probe(addr: &ServerAddr, zone: Zone, net: &Net) -> Result<Self> {
+    async fn probe(addr: &ServerAddr, zone: Zone, net: &Net, for_key: bool) -> Result<Self> {
         if !net.ready()? {
             return Err(Error::Paused);
         }
@@ -196,13 +209,20 @@ impl Wire {
             codec: Obfuscated::for_dc(Abridged::new(), zone.signed()),
             received: Vec::new(),
             plain_clock: Session::new(0, 0).map_err(|_| Error::Auth)?,
+            opening: None,
         };
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| Error::Auth)?;
-        let tl::enums::ResPq::Pq(answer) = w.plain(&tl::functions::ReqPq { nonce }, net).await?;
-        if answer.nonce != nonce {
+        let (query, step) = auth::step1().map_err(|_| Error::Auth)?;
+        let nonce = query.nonce;
+        let answer = if for_key {
+            w.plain(&query, net).await?
+        } else {
+            w.plain(&tl::functions::ReqPq { nonce }, net).await?
+        };
+        let tl::enums::ResPq::Pq(pq) = &answer;
+        if pq.nonce != nonce {
             return Err(Error::BadFrame);
         }
+        w.opening = for_key.then_some((step, answer));
         let now = Instant::now();
         let duration = now.duration_since(t).as_millis() as u64;
         stats.probe_successes.fetch_add(1, Relaxed);

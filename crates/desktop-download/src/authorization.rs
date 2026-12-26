@@ -185,8 +185,7 @@ impl Keyring {
 }
 
 async fn exchange(w: &mut Wire, plan: &Plan, net: &Net) -> Result<auth::Finished> {
-    let (q, a) = auth::step1().map_err(|_| Error::Auth)?;
-    let pq = w.plain(&q, net).await?;
+    let (a, pq) = w.opening.take().ok_or(Error::Auth)?;
     let dc = i32::from(plan.route.zone.signed());
     let keys = match &plan.trust {
         Trust::Cdn(keys) => Some(keys.clone()),
@@ -224,7 +223,8 @@ async fn exchange(w: &mut Wire, plan: &Plan, net: &Net) -> Result<auth::Finished
 
 async fn create(plan: &Plan, net: &Net, dial: &mut Retry) -> Result<Authorized> {
     net.wait().await?;
-    let mut w = plan.route.connect(net, dial.connect_timeout()).await?;
+    let budget = dial.connect_timeout(net.dial_hint(plan.route.zone.id()));
+    let mut w = plan.route.connect_for_key(net, budget).await?;
     dial.connected();
     let when = Instant::now();
     let done = timeout(Duration::from_secs(12), exchange(&mut w, plan, net))
@@ -285,8 +285,9 @@ async fn bind_until_ready(
                 session.reset().map_err(|_| Error::Auth)?;
                 net.wait().await?;
                 net.stats.socket_reconnects.fetch_add(1, Relaxed);
+                let budget = Duration::from_secs(1 << attempt);
                 w = route
-                    .connect(net, Duration::from_secs(1 << attempt))
+                    .connect(net, budget.max(net.dial_hint(route.zone.id())))
                     .await?;
             }
             Err(e) => return Err(e),

@@ -98,8 +98,9 @@ impl Peer {
         let pq = tl::enums::ResPq::Pq(tl::types::ResPq {
             nonce,
             server_nonce: [0; 16],
-            pq: vec![1; 8],
-            server_public_key_fingerprints: vec![1],
+            // A usable answer, since a key exchange continues from it.
+            pq: 0x17ED48941A08F981u64.to_be_bytes().to_vec(),
+            server_public_key_fingerprints: vec![-3414540481677951611],
         })
         .to_bytes();
         let mut bytes = vec![0; 8];
@@ -293,12 +294,15 @@ async fn cold_worker_waits_inside_acquire_and_only_surfaces_exhausted_io() {
                 .is_err()
         );
         // Every probe succeeds. Break each actual handshake *after* receiving
-        // its first plaintext request. No cached or synthetic temp keys.
+        // its first plaintext request, which continues from the probe's answer
+        // instead of asking for it again. No cached or synthetic temp keys.
         for _ in 0..5 {
             let mut p = Peer::accept_probe(&listener, true, 4, || {}).await;
             assert!(net.ready().unwrap());
             let handshake = p.read().await.unwrap();
             assert_eq!(&handshake[..8], &[0; 8]);
+            let step2 = <tl::functions::ReqDhParams as tl::Identifiable>::CONSTRUCTOR_ID;
+            assert_eq!(&handshake[20..24], &step2.to_le_bytes());
             p.io.shutdown().await.unwrap();
         }
         assert!(matches!(reply.get().await, Err(Error::Eof | Error::Io)));
@@ -333,6 +337,39 @@ async fn cold_worker_retries_one_dial_timeout_but_fails_closed_on_wrong_nonce() 
     })
     .await
     .expect("dial timeout did not progress");
+}
+
+#[tokio::test]
+async fn one_slow_connection_spares_the_next_session_the_same_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plan = plan(listener.local_addr().unwrap());
+    let keys = Arc::new(Keyring::default());
+    seed(&keys, &plan);
+    let net = test_net();
+    let server = tokio::spawn(async move {
+        // The first dial gives up after a second. The next two are answered
+        // about 1.2 seconds in, too late for a budget that starts over.
+        let (_silent, _) = listener.accept().await.unwrap();
+        let mut peers = Vec::new();
+        for delay in [2200, 1200] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let mut peer = Peer::accept(&listener, true).await;
+            let request = peer.requests().await.unwrap().pop().unwrap();
+            peer.respond(request.id, vec![7; PART]).await;
+            peers.push(peer);
+        }
+    });
+    for _ in 0..2 {
+        let link = Link::open(plan.clone(), net.clone(), keys.clone(), || panic!());
+        let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(5), reply.get()).await,
+            Ok(Ok(Answer::Bytes(_)))
+        ));
+    }
+    server.await.unwrap();
+    let s = net.stats.snapshot();
+    assert_eq!((s.probes, s.connect_timeouts), (3, 1));
 }
 
 #[tokio::test]

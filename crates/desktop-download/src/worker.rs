@@ -235,13 +235,13 @@ impl Worker {
             let candidate = match stream {
                 Some(w) => Ok(w),
                 None => {
+                    let route = &self.plan.route;
+                    let hint = self.net.dial_hint(route.zone.id());
                     interruptible(
                         &mut state.ledger,
                         &mut self.rx,
                         &self.wake,
-                        self.plan
-                            .route
-                            .connect(&self.net, state.retry.connect_timeout()),
+                        route.connect(&self.net, state.retry.connect_timeout(hint)),
                     )
                     .await
                 }
