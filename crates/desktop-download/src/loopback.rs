@@ -67,12 +67,8 @@ impl Peer {
     pub async fn accept(listener: &TcpListener, valid: bool) -> Self {
         Self::accept_probe(listener, valid, -4, || {}).await
     }
-    async fn accept_probe(
-        listener: &TcpListener,
-        valid: bool,
-        dc: i16,
-        before: impl FnOnce(),
-    ) -> Self {
+    /// Take a connection and its probe, without answering it.
+    async fn open(listener: &TcpListener, dc: i16) -> (Self, Vec<u8>) {
         let (mut io, addr) = listener.accept().await.unwrap();
         assert!(addr.ip().is_loopback());
         io.set_nodelay(true).unwrap();
@@ -89,6 +85,15 @@ impl Peer {
             session: 0,
         };
         let request = p.read().await.unwrap();
+        (p, request)
+    }
+    async fn accept_probe(
+        listener: &TcpListener,
+        valid: bool,
+        dc: i16,
+        before: impl FnOnce(),
+    ) -> Self {
+        let (mut p, request) = Self::open(listener, dc).await;
         let mut nonce: [u8; 16] = request[24..40].try_into().unwrap();
         if !valid {
             nonce[3] ^= 1;
@@ -503,6 +508,32 @@ async fn wire_limit_persists_before_the_request_returns() {
     server.await.unwrap();
     assert!(!net.ready().unwrap());
     assert_eq!(net.stats.snapshot().flood_waits, 1);
+}
+
+#[tokio::test]
+async fn a_rejected_plain_probe_retries_and_keeps_the_shared_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plan = plan(listener.local_addr().unwrap());
+    let keys = Arc::new(Keyring::default());
+    seed(&keys, &plan);
+    let net = test_net();
+    let link = Link::open(plan.clone(), net.clone(), keys.clone(), false, || panic!());
+    let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
+    timeout(Duration::from_secs(4), async {
+        // A limit still ends the request at once.
+        for status in [-404i32, -404, -429] {
+            let (mut peer, _) = Peer::open(&listener, -4).await;
+            peer.send(&status.to_le_bytes()).await;
+        }
+        assert!(matches!(reply.get().await, Err(Error::Limit(60))));
+    })
+    .await
+    .unwrap();
+    // The other sessions of this DC still use the same key.
+    assert!(keys.acquire(&plan, &net).await.unwrap().start.is_none());
+    let s = net.stats.snapshot();
+    assert_eq!((s.probes, s.media_io, s.flood_waits), (3, 2, 1));
+    assert_eq!((s.expired_keys, s.file_requests), (0, 0));
 }
 
 #[tokio::test]

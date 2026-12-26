@@ -271,6 +271,9 @@ impl Worker {
                     state.ledger.connected();
                     self.stream(&mut w, state, temp).await
                 }
+                // A plain probe never used the shared key, so its -404 is an
+                // ordinary lost connection and must not expire that key.
+                Err(Error::KeyExpired) => Err(Error::Io),
                 Err(e) => Err(e),
             };
             let error = match result {

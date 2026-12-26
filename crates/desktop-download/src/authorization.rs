@@ -278,7 +278,7 @@ async fn bind_until_ready(
         match bind(&mut w, session, key, permanent, expires, net).await {
             Ok(acks) => return Ok((w, acks)),
             // bind() already charged the shared gate. Discard the unpublished
-            // key and let Keyring::one re-enter create() through net.wait().
+            // key and let Keyring::acquire re-enter create() through net.wait().
             // A terminal limit is never converted to a retryable pause.
             Err(Error::Wait(_)) => return Err(Error::Paused),
             Err(Error::Eof | Error::Io | Error::ReceiveTimeout | Error::Rebind) if attempt < 3 => {
