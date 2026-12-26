@@ -3,7 +3,7 @@
 use crate::{
     Config, Error, Guard, MAX_SESSIONS, PART, Result, Snapshot, WINDOW,
     authorization::{Keyring, Plan, Tag},
-    balance::{Balance, Flight, IDLE, Slot, Ticket},
+    balance::{Balance, IDLE, Slot, Ticket},
     packet::{Answer, ReadPart},
     policy::Net,
     queue::{Demand, Queue},
@@ -86,13 +86,23 @@ impl State {
             .min_by_key(|&id| (last.is_some_and(|dc| id <= dc), id))
     }
     fn retire(&mut self, dc: Zone, slot: Slot) {
-        // Roll over the slot and all its permits before waking any caller.
+        // Balance has just removed the last session. Rebook every outstanding
+        // ticket before dropping the lock or waking an ordinary admission.
         let r = self.regions.get_mut(&dc).unwrap();
-        r.balance.rotate(slot, Instant::now(), &mut r.admitted);
+        let now = Instant::now();
+        for ticket in r.admitted.values_mut().filter(|t| t.slot == slot) {
+            *ticket = r
+                .balance
+                .reserve(now, ticket.pause, true)
+                .expect("a retirement always leaves a live session");
+        }
         debug_assert_eq!(r.admitted.len(), r.balance.in_flight());
         let origin = Origin { dc, slot };
-        self.sockets
-            .retain(|_, s| s.usage.remove(&origin).is_none() || !s.usage.is_empty());
+        self.sockets.retain(|id, s| {
+            let used = s.usage.remove(&origin).is_some();
+            let local = id.zone == dc && id.index == slot.index;
+            !(s.usage.is_empty() && (used || local))
+        });
     }
     fn reap(&mut self, now: Instant, net: &Net) -> Option<Instant> {
         self.expire_preparation(now, net);
@@ -270,19 +280,11 @@ impl Lease {
         let r = s.regions.get_mut(&self.dc).unwrap();
         let ticket = r.admitted.remove(&request).expect("one permit per lease");
         debug_assert!(r.balance.owns(ticket.slot));
-        let guard = self.hub.net.guard.status();
-        let ready = guard.is_ok_and(|(until, _)| until <= Instant::now());
-        let marker = guard.map_or(0, |(_, m)| m);
-        let fast = r.balance.finish(ticket, now, ok && ready, marker);
-        let retired = if fast {
-            r.balance.stalled(&r.admitted, now, marker)
-        } else {
-            None
-        };
+        let marker = self.hub.net.guard.status().map_or(u64::MAX, |(_, m)| m);
+        let retired = r.balance.finish(ticket, now, ok, marker);
         let idle = r.balance.in_flight() == 0;
         if let Some(slot) = retired {
             s.retire(self.dc, slot);
-            self.hub.net.stats.slow_rotations.fetch_add(1, Relaxed);
             self.hub.retired.notify_waiters();
         }
         if idle
@@ -302,37 +304,15 @@ impl Lease {
     }
     fn submit(&mut self, plan: &Plan, query: ReadPart) -> Result<Reply> {
         let mut state = self.hub.state.lock().unwrap();
-        let ticket = state
-            .regions
-            .get_mut(&self.dc)
-            .unwrap()
-            .admitted
-            .get_mut(&self.request.unwrap())
-            .expect("one permit per lease");
-        // Stop this offset before opening its successor, without failing
-        // other reads that still have replay credit on the same worker.
-        if ticket
-            .flight
-            .as_ref()
-            .is_some_and(|f| f.spent().writes > crate::ledger::MAX_REPLAYS)
-        {
-            return Err(Error::RetryBudget);
-        }
         let origin = Origin {
             dc: self.dc,
-            slot: ticket.slot,
+            slot: state.regions[&self.dc].admitted[&self.request.unwrap()].slot,
         };
         let id = Physical {
             zone: plan.route.zone,
             index: origin.slot.index,
             tag: plan.tag(),
         };
-        if id.zone == self.dc && matches!(id.zone, Zone::Media(_)) {
-            ticket
-                .flight
-                .get_or_insert_with(|| Arc::new(Flight::default()));
-        }
-        let flight = ticket.flight.clone();
         if state.sockets.get(&id).is_some_and(|s| s.link.stopped()) {
             state.sockets.remove(&id);
         }
@@ -352,7 +332,7 @@ impl Lease {
             .sockets
             .entry(id)
             .or_insert_with(|| self.hub.socket(id, plan, false));
-        let reply = socket.link.submit_tracked(query, flight)?;
+        let reply = socket.link.submit(query)?;
         self.hub.net.first(&self.hub.net.stats.first_request_ms);
         self.link = Some((id, socket.generation, origin.slot));
         socket.idle = None;
@@ -369,7 +349,7 @@ impl Lease {
         if self.link.is_some() {
             return Err(Error::Protocol);
         }
-        for attempt in 0..=crate::ledger::MAX_REPLAYS {
+        for attempt in 0..=crate::MAX_PER_FILE {
             if attempt != 0 {
                 self.hub.net.wait().await?;
             }
@@ -498,8 +478,14 @@ impl Hub {
         let origins: Vec<_> = physical.usage.keys().copied().collect();
         for Origin { dc, slot } in origins {
             let r = s.regions.get_mut(&dc).unwrap();
-            r.balance.timed_out(slot);
+            if let Some(old) = r.balance.timed_out(slot, Instant::now()) {
+                s.retire(dc, old);
+            }
         }
+        drop(s);
+        self.retired.notify_waiters();
+        self.changed.notify_waiters();
+        self.schedule.notify_one();
     }
     #[cfg(test)]
     pub async fn grant(
@@ -577,7 +563,7 @@ impl Hub {
                 if ready && fresh && large && matches!(source, Zone::Media(_)) {
                     r.balance.start_large(cap);
                 }
-                if ready && let Some(ticket) = r.balance.reserve(now, pause) {
+                if ready && let Some(ticket) = r.balance.reserve(now, pause, false) {
                     r.queue.remove(owner, demand);
                     w.admitted = true;
                     self.net

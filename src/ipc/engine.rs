@@ -76,7 +76,6 @@ impl Backend {
             state_requests,
             server_errors,
             session_rehomes,
-            slow_rotations,
             idle_closes,
             peak_file_frames_1s,
             dispatched_bytes,

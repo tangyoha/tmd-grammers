@@ -168,7 +168,7 @@ counters! {
     unhandled_disconnects,part_retries,flood_waits,file_requests,peak_dc_slots,
     peak_on_link,active_sessions,peak_sessions,protocol_fixes,session_resets,
     expired_keys,connect_timeouts,probes,containers,media_connections,normal_connections,
-    cdn_connections,acknowledgments,state_requests,server_errors,session_rehomes,slow_rotations,
+    cdn_connections,acknowledgments,state_requests,server_errors,session_rehomes,
     idle_closes,peak_file_frames_1s,dispatched_bytes,verified_bytes,
     first_request_ms,first_bind_ms,first_connect_ms,first_file_ms,last_probe_ms,
     probe_successes,probe_socket_ms,probe_handshake_ms,probe_socket_ready,

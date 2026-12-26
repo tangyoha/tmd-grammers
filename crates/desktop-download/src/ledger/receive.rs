@@ -104,7 +104,7 @@ impl Ledger {
             let mut retained = VecDeque::new();
             for p in self.work.drain(..) {
                 if p.stamp.is_some_and(|s| ids.contains(&s.id)) {
-                    p.call.complete(Err(Error::Protocol));
+                    let _ = p.call.reply.send(Err(Error::Protocol));
                 } else {
                     retained.push_back(p)
                 }
@@ -249,7 +249,7 @@ impl Ledger {
                         self.resets = 0;
                         self.control.corrections = 0;
                     }
-                    p.call.complete(answer);
+                    let _ = p.call.reply.send(answer);
                     completed += 1;
                 }
                 Event::Ack(ids) => {
