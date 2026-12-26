@@ -71,7 +71,10 @@ pub(crate) fn repair(
     let locked = paths::Root::open_scoped(root, profile, false)?;
     let output = locked.output(relative, false)?;
     let name = &output.path;
-    let mut digest_file = paths::regular(&receipt(name, key))?.ok_or("missing_receipt")?;
+    let (mut digest_file, _) = locked
+        .receipts(false)?
+        .open(receipt(name, key), false)?
+        .ok_or("missing_receipt")?;
     let mut expected = String::new();
     (&mut digest_file)
         .take(65)
@@ -170,9 +173,13 @@ mod tests {
         assert!(alias.exists());
         run(false).unwrap();
         assert!(dest.exists() && alias.exists());
+        let meta = dir.join(".tdl-meta");
+        fs::create_dir(&meta).unwrap();
+        let central = meta.join(receipt.file_name().unwrap());
+        fs::rename(&receipt, &central).unwrap();
         run(true).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), data);
-        assert!(!alias.exists() && receipt.exists());
+        assert!(!alias.exists() && central.exists());
         assert_eq!(run(true), Err("missing_alias"));
         fs::write(&alias, data).unwrap();
         fs::hard_link(&alias, &extra).unwrap();

@@ -25,7 +25,8 @@ impl paths::Root {
     fn local(&self, user_id: i64, item: &Item, sha256: &str, delete: bool) -> Result<File> {
         let out = self.output(&item.path, false)?;
         let key = item.key(user_id, out.stable())?;
-        let queue::Check::Expected(digest) = download::check(&out.path, &key)? else {
+        let Some(digest) = download::expected_digest(&self.receipts(false)?, &out.path, &key)?
+        else {
             return Err("missing_receipt");
         };
         if digest != sha256 {
@@ -106,7 +107,8 @@ impl paths::Root {
         let key = job.item.key(user_id, out.stable())?;
         let identity = tdl_rust::transfer::file_identity(&file).ok_or("missing_identity")?;
         let (marker, proof) = download::owner_receipt(&out.path, &key, &job.sha256, identity);
-        let mut owner = paths::open_file(&marker, true)?.ok_or("missing_identity")?;
+        let receipts = self.receipts(false)?;
+        let (mut owner, _marker) = receipts.open(marker, true)?.ok_or("missing_identity")?;
         let mut bytes = [0; 64];
         if owner.metadata().map_err(|_| "missing_identity")?.len() != 64
             || std::io::Read::read_exact(&mut owner, &mut bytes).is_err()
@@ -125,7 +127,7 @@ impl paths::Root {
         #[cfg(unix)]
         {
             tdl_rust::transfer::unlink_unix(&file, &out.path)?;
-            let _ = tdl_rust::transfer::unlink_unix(&owner, &marker);
+            let _ = tdl_rust::transfer::unlink_unix(&owner, &_marker);
         }
         Ok(json!(true))
     }
@@ -135,6 +137,56 @@ impl paths::Root {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn cleanup_checks_the_central_owner_first_then_supports_legacy_files() {
+        let tmp = std::env::temp_dir().join(format!("tmd-owner-{}", getrandom::u64().unwrap()));
+        let profile = tmp.join("profile");
+        let media = tmp.join("media");
+        fs::create_dir_all(&profile).unwrap();
+        {
+            let root = paths::Root::open(&media, &profile).unwrap();
+            let item = Item {
+                peer: "-1001234567890".into(),
+                message_id: 12,
+                media_id: "document:42".into(),
+                size: 4,
+                path: "chat/month/video.mp4".into(),
+            };
+            let out = root.output(&item.path, true).unwrap();
+            let key = item.key(55, out.stable()).unwrap();
+            let sha256 = format!("{:x}", Sha256::digest(b"data"));
+            let job = || Cleanup {
+                item: item.clone(),
+                sha256: sha256.clone(),
+            };
+            let receipts = root.receipts(true).unwrap();
+            fs::write(&out.path, b"data").unwrap();
+            let identity =
+                tdl_rust::transfer::file_identity(&File::open(&out.path).unwrap()).unwrap();
+            let legacy_hash = download::receipt(&out.path, &key);
+            let (legacy_owner, _) = download::owner_receipt(&out.path, &key, &sha256, identity);
+            let central_hash = receipts.target(&legacy_hash).unwrap();
+            let central_owner = receipts.target(&legacy_owner).unwrap();
+            fs::write(&central_hash, &sha256).unwrap();
+            download::record_owner(&receipts, &out.path, &key, &sha256, identity);
+            assert_eq!(fs::read_dir(media.join(".tdl-meta")).unwrap().count(), 2);
+            assert_eq!(fs::read_dir(media.join("chat/month")).unwrap().count(), 1);
+            assert!(root.local(55, &item, &sha256, false).is_ok());
+
+            // A damaged new proof must block cleanup even with a good legacy copy.
+            fs::rename(&central_owner, &legacy_owner).unwrap();
+            fs::write(&central_owner, "0".repeat(64)).unwrap();
+            assert_eq!(root.cleanup_for(55, job()).await, Err("missing_identity"));
+            assert!(out.path.exists() && legacy_owner.exists());
+            fs::remove_file(&central_owner).unwrap();
+            fs::rename(&central_hash, &legacy_hash).unwrap();
+            assert_eq!(root.cleanup_for(55, job()).await, Ok(json!(true)));
+            assert!(!out.path.exists() && !legacy_owner.exists());
+            assert_eq!(fs::read_to_string(legacy_hash).unwrap(), sha256);
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[tokio::test]
     async fn cleanup_requires_the_exact_user_media_and_current_file_digest() {
@@ -179,8 +231,10 @@ mod tests {
             let identify =
                 || tdl_rust::transfer::file_identity(&File::open(&out.path).unwrap()).unwrap();
             let original = identify();
-            download::record_owner(&out.path, &key, &sha256, original);
+            let receipts = root.receipts(true).unwrap();
+            download::record_owner(&receipts, &out.path, &key, &sha256, original);
             let (old, _) = download::owner_receipt(&out.path, &key, &sha256, original);
+            let old = receipts.target(&old).unwrap();
             let proof = fs::read(&old).unwrap();
             // Keep the first inode allocated. The replacement has identical
             // bytes, the same path, and the same account/media SHA-256 receipt.
@@ -192,13 +246,14 @@ mod tests {
             let fresh = identify();
             assert_ne!(original, fresh);
             let (marker, _) = download::owner_receipt(&out.path, &key, &sha256, fresh);
+            let marker = receipts.target(&marker).unwrap();
             // A copied or pre-existing sidecar must not be accepted or overwritten.
             fs::write(&marker, &proof).unwrap();
-            download::record_owner(&out.path, &key, &sha256, fresh);
+            download::record_owner(&receipts, &out.path, &key, &sha256, fresh);
             assert_eq!(fs::read(&marker).unwrap(), proof);
             assert_eq!(root.cleanup_for(55, job()).await, Err("missing_identity"));
             fs::remove_file(&marker).unwrap();
-            download::record_owner(&out.path, &key, &sha256, fresh);
+            download::record_owner(&receipts, &out.path, &key, &sha256, fresh);
             assert_eq!(root.cleanup_for(55, job()).await, Ok(json!(true)));
             assert!(!out.path.exists());
             assert!(!marker.exists());

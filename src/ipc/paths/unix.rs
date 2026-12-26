@@ -41,7 +41,7 @@ fn descend(parent: &File, component: &std::ffi::OsStr, create: bool) -> Result<F
         Err(_) => Err("unsafe_path"),
     }
 }
-fn verify_dir(dir: &File, path: &Path) -> Result<()> {
+pub(super) fn verify_dir(dir: &File, path: &Path) -> Result<()> {
     let m = dir.metadata().map_err(|_| "unsafe_path")?;
     let target = path.symlink_metadata().map_err(|_| "unsafe_path")?;
     if !target.is_dir() || target.dev() != m.dev() || target.ino() != m.ino() {
@@ -106,6 +106,13 @@ impl Root {
             _held: vec![dir],
         })
     }
+    pub(super) fn meta_dir(&self, path: PathBuf, create: bool) -> Result<(PathBuf, File)> {
+        verify_dir(&self._held[0], &self.path)?;
+        let dir = descend(&self._held[0], META.as_ref(), create)?;
+        verify_dir(&dir, &path)?;
+        Ok((path, dir))
+    }
+
     pub fn output(&self, relative: &str, create: bool) -> Result<Output> {
         if relative.len() > 8192 || relative.split('/').count() > 64 {
             return Err("unsafe_path");

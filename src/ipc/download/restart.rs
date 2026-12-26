@@ -15,6 +15,7 @@ const BLOCK: usize = 256 << 10;
 const TAIL: usize = 123;
 const SIZE: usize = 7 * BLOCK + TAIL;
 const CHILD: &str = "TDL_TEST_QUEUE_EXIT";
+const IDENTITY: &str = "tmd-v2:offline";
 const RECEIPT: &str = ".tdl-offline.sha256";
 const OUTPUT: &str = "测试 文件 2.bin";
 
@@ -23,12 +24,14 @@ fn payload() -> Vec<u8> {
 }
 
 async fn attempt(dir: &Path, stage: &str) {
-    let path = dir.join(OUTPUT);
-    let receipt = check(&path, "offline").unwrap();
+    let root = paths::Root::open(&dir.join("media"), &dir.join("profile")).unwrap();
+    let out = Arc::new(root.output(&format!("chat/{OUTPUT}"), true).unwrap());
+    let path = out.path.clone();
+    let verify = verifier(&root, &path, "offline").unwrap();
     assert_eq!(
         transfer::checkpoint_block(
             &path,
-            "offline-document",
+            IDENTITY,
             SIZE as u64,
             if stage == "sparse" { BLOCK } else { 128 << 10 }
         )
@@ -40,10 +43,10 @@ async fn attempt(dir: &Path, stage: &str) {
     let expected: [u8; 32] = Sha256::digest(payload()).into();
     let target = transfer::Target {
         path: &path,
-        directory: None,
+        directory: Some(out.clone()),
         check: Some(Box::new(move |digest| {
             assert_eq!(digest, expected);
-            receipt.verify(digest)?;
+            verify(digest)?;
             if verifying {
                 process::exit(42);
             }
@@ -54,7 +57,7 @@ async fn attempt(dir: &Path, stage: &str) {
     let mut first_update = true;
     let run = transfer::download_to(
         target,
-        "offline-document",
+        IDENTITY,
         SIZE as u64,
         8,
         BLOCK,
@@ -96,23 +99,24 @@ async fn attempt(dir: &Path, stage: &str) {
     drop(file);
     let digest = queue::hex_digest(expected);
     let (marker, _) = owner_receipt(&path, "offline", &digest, identity);
-    // Resuming with a legacy digest works. A later verified skip cannot
-    // retroactively authorize deletion of whichever file happens to be here.
-    let verify = check(&path, "offline").unwrap();
+    let receipts = root.receipts(false).unwrap();
+    let marker = receipts.target(&marker).unwrap();
+    // A verified skip cannot authorize deletion of a replacement file.
+    let verify = expected_digest(&root.receipts(false).unwrap(), &path, "offline").unwrap();
     let (_, stop) = watch::channel(false);
     assert!(
-        complete(&path, &verify, SIZE as u64, stop)
+        complete(&path, verify.clone(), SIZE as u64, stop)
             .unwrap()
             .is_some()
     );
     assert!(!marker.exists());
     // An unavailable sidecar must not damage or invalidate completed output.
     fs::create_dir(&marker).unwrap();
-    record_owner(&path, "offline", &digest, identity);
+    record_owner(&receipts, &path, "offline", &digest, identity);
     fs::remove_dir(&marker).unwrap();
     let (_, stop) = watch::channel(false);
     assert!(
-        complete(&path, &verify, SIZE as u64, stop)
+        complete(&path, verify, SIZE as u64, stop)
             .unwrap()
             .is_some()
     );
@@ -134,7 +138,7 @@ async fn resume_across_process_exits() {
                 .to_string_lossy()
                 .starts_with("tdl-queue-loss-")
         );
-        attempt(&dir, &stage).await;
+        attempt(&env::temp_dir().join(dir.file_name().unwrap()), &stage).await;
         panic!("child returned without reaching the exit point");
     }
     let dir = env::temp_dir().join(format!(
@@ -145,8 +149,10 @@ async fn resume_across_process_exits() {
             .unwrap()
             .as_nanos()
     ));
-    fs::create_dir(&dir).unwrap();
-    let dir = dir.canonicalize().unwrap();
+    let chat = dir.join("media/chat");
+    let meta = dir.join("media/.tdl-meta");
+    fs::create_dir_all(&chat).unwrap();
+    fs::create_dir(dir.join("profile")).unwrap();
     let interrupt = |stage: &str, code: i32| {
         let child = Command::new(env::current_exe().unwrap())
             .current_dir(&dir)
@@ -159,13 +165,14 @@ async fn resume_across_process_exits() {
             .output()
             .unwrap();
         assert_eq!(child.status.code(), Some(code), "{child:?}");
-        assert!(!dir.join(OUTPUT).exists());
+        assert!(!chat.join(OUTPUT).exists());
     };
 
     // Leave only odd parts, including the short tail, on disk.
     interrupt("sparse", 41);
-    assert!(!dir.join(RECEIPT).exists());
-    for entry in fs::read_dir(&dir).unwrap() {
+    let receipt = meta.join(RECEIPT);
+    assert!(!receipt.exists());
+    for entry in fs::read_dir(&chat).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|s| s != "part") {
             continue;
@@ -179,26 +186,29 @@ async fn resume_across_process_exits() {
         }
     }
     interrupt("receipt", 42);
+    assert!(
+        !chat.join(RECEIPT).exists(),
+        "digest leaked into the media folder"
+    );
     assert_eq!(
-        fs::read_to_string(dir.join(RECEIPT)).unwrap(),
+        fs::read_to_string(&receipt).unwrap(),
         format!("{:x}", Sha256::digest(payload()))
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            fs::metadata(dir.join(RECEIPT))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o077,
+            fs::metadata(&receipt).unwrap().permissions().mode() & 0o077,
             0
         );
     }
     attempt(&dir, "finish").await;
-    assert_eq!(fs::read(dir.join(OUTPUT)).unwrap(), payload());
-    for name in [OUTPUT, RECEIPT] {
-        fs::remove_file(dir.join(name)).unwrap();
-    }
-    fs::remove_dir(dir).unwrap(); // All partials and locks must have gone.
+    assert_eq!(fs::read(chat.join(OUTPUT)).unwrap(), payload());
+    fs::remove_file(chat.join(OUTPUT)).unwrap();
+    fs::remove_file(receipt).unwrap();
+    fs::remove_dir(chat).unwrap(); // All partials and locks must have gone.
+    fs::remove_dir(meta).unwrap();
+    fs::remove_dir(dir.join("media")).unwrap();
+    fs::remove_dir(dir.join("profile")).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
