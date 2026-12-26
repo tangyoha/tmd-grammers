@@ -482,6 +482,26 @@ class UserPipeTests(CheckedLoop):
             await asyncio.wait_for(pending, 2)
         self.assertEqual(self.log.read_text().splitlines(), ["start", "download"])
 
+    async def test_terminal_error_wakes_a_query_already_waiting_for_cooldown(self):
+        client = self.client("fatal_during_wait")
+        job = asyncio.create_task(client.resolve_chat("me"))
+        await self.wait_for_cooldown(client)
+        # The peer has settled the read. Its terminal error now has no request id.
+        await client.status(restart=False)
+        with self.assertRaisesRegex(UserError, "unauthorized"):
+            await asyncio.wait_for(job, 2)
+        self.assertEqual(client.cooldown_seconds, 0)
+        with self.assertRaisesRegex(UserError, "unauthorized"):
+            await asyncio.wait_for(client.resolve_chat("me"), 2)
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "read", "status"])
+
+    async def test_failed_cooldown_save_supersedes_the_pending_wait(self):
+        client = self.client("fatal_after_reply")
+        with self.assertRaisesRegex(UserError, "write_cooldown"):
+            await asyncio.wait_for(client.resolve_chat("me"), 2)
+        self.assertEqual(client.cooldown_seconds, 0)
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "read"])
+
     async def test_worker_flood_cannot_confirm_or_replay_dispatched_send(self):
         client = self.client("flood_send")
         with self.assertRaises(SendUnknown):

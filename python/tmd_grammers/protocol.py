@@ -9,6 +9,7 @@ from .client import DownloadError, _error
 
 VERSION = 2
 LIMIT = 1 << 20
+FLOOD_ERRORS = ("flood_wait", "transport_flood")
 CAPS = frozenset(
     (
         "identity",
@@ -123,8 +124,9 @@ async def _finish(operation, *, propagate=False):
 class Connection:
     """A process generation owns its reader, pending table and write order."""
 
-    def __init__(self, on_cooldown=None):
+    def __init__(self, on_cooldown=None, on_failure=None):
         self.on_cooldown = on_cooldown
+        self.on_failure = on_failure
         self.epoch = secrets.token_hex(16)
         self.proc = None
         self.reader = None
@@ -214,7 +216,7 @@ class Connection:
             raise PipeLost("pipe_lost") from None
         if isinstance(event, dict) and event.get("ok") is False:
             code = _error(event)
-            if code in ("flood_wait", "transport_flood") and "cooldown_ms" in event:
+            if code in FLOOD_ERRORS and "cooldown_ms" in event:
                 self._cooldown(event["cooldown_ms"], exiting=True)
             raise UserError(code)
         if (
@@ -235,6 +237,9 @@ class Connection:
             self.on_cooldown(ms, exiting=exiting)
 
     def _fail(self, exc):
+        # A request may already be waiting outside the pending table.
+        if self.on_failure:
+            self.on_failure(exc)
         if not self.broken:
             self.broken = exc
             if self.proc and self.proc.stdin:

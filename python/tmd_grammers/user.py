@@ -11,10 +11,16 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from .client import DownloadCancelled, DownloadResult, _EXECUTABLE
-from .protocol import Connection, PipeLost, SendUnknown, UserError, decimal
+from .client import _EXECUTABLE, DownloadCancelled, DownloadResult
+from .protocol import (
+    FLOOD_ERRORS,
+    Connection,
+    PipeLost,
+    SendUnknown,
+    UserError,
+    decimal,
+)
 
-_FLOODS = ("flood_wait", "transport_flood")
 _FATAL = frozenset(
     (
         "unauthorized",
@@ -248,6 +254,8 @@ class UserClient:
     @property
     def cooldown_seconds(self):
         """Remaining account wait, including time between worker generations."""
+        if self._fatal:
+            return 0
         return max(0, math.ceil(self._cooldown_until - time.monotonic()))
 
     def _defer(self, ms, *, exiting=False):
@@ -263,6 +271,13 @@ class UserClient:
         if self._resume:
             self._resume.cancel()
         self._resume = asyncio.create_task(asyncio.sleep(ms / 1000))
+
+    def _worker_failed(self, exc):
+        if self._fatal or isinstance(exc, PipeLost) or str(exc) in FLOOD_ERRORS:
+            return
+        self._fatal = str(exc)
+        if self._resume:
+            self._resume.cancel()
 
     def _active_time(self, now):
         # Only the union of account waits is excluded from an RPC's timeout.
@@ -311,7 +326,7 @@ class UserClient:
                 return await self._connect()
             except UserError as exc:
                 # A very short saved wait may expire during process cleanup.
-                if str(exc) not in _FLOODS or self._cooldown_until <= previous:
+                if str(exc) not in FLOOD_ERRORS or self._cooldown_until <= previous:
                     raise
 
     async def _connect(self):
@@ -324,12 +339,8 @@ class UserClient:
             if old and old.alive and not self._fatal:
                 return old
             if old:
-                had_error = old.broken
                 await old.close()
                 self._connection = None
-                if had_error and not isinstance(had_error, PipeLost) and str(had_error) not in _FLOODS:
-                    self._fatal = str(had_error)
-                    raise UserError(self._fatal)
             if self._fatal:
                 raise UserError(self._fatal)
             if self._needs_backoff:
@@ -348,7 +359,7 @@ class UserClient:
             if self._closed.is_set():
                 raise UserError("closed")
             self._needs_backoff = True
-            c = Connection(self._defer)
+            c = Connection(self._defer, self._worker_failed)
             self._starting = asyncio.create_task(c.open(self._command, self._hello))
             try:
                 identity = await asyncio.wait_for(self._starting, self._start_timeout)
@@ -359,7 +370,7 @@ class UserClient:
                 if isinstance(exc, asyncio.TimeoutError):
                     raise UserError("startup_timeout") from None
                 if isinstance(exc, UserError) and str(exc) in _FATAL:
-                    self._fatal = str(exc)
+                    self._worker_failed(exc)
                 raise
             finally:
                 self._starting = None
@@ -405,6 +416,8 @@ class UserClient:
 
             def mark_dispatch():
                 nonlocal dispatched
+                if cancelled and cancelled():
+                    raise DownloadCancelled("cancelled")
                 if before_write is not None:
                     before_write()
                 dispatched = True
@@ -483,7 +496,7 @@ class UserClient:
                     raise exc
                 lost_pipe = True
             except UserError as exc:
-                if str(exc) in _FLOODS:
+                if str(exc) in FLOOD_ERRORS:
                     if write and dispatched and c.broken:
                         raise SendUnknown("send_unknown") from None
                     if (
@@ -493,9 +506,6 @@ class UserClient:
                     ):
                         continue
                 if str(exc) in _FATAL:
-                    self._fatal = str(exc)
-                    if self._resume:
-                        self._resume.cancel()
                     c._fail(exc)
                 if (
                     write
@@ -821,8 +831,6 @@ class UserClient:
 
                 def dispatch():
                     nonlocal submitted
-                    if cancelled and cancelled():
-                        raise DownloadCancelled("cancelled")
                     submitted = True
 
                 try:
@@ -888,10 +896,10 @@ class UserClient:
                 ):
                     raise SendUnknown("send_unknown")
             retained = []
-            if cleanup is True and mode == "upload" and not (cancelled and cancelled()):
+            if cleanup is True and mode == "upload":
                 relocated = body is None and not journal.matches_original(key, payload)
                 for m in payload["members"]:
-                    if relocated:
+                    if relocated or (cancelled and cancelled()):
                         retained.append(m["message_id"])
                         continue
                     try:
@@ -908,6 +916,7 @@ class UserClient:
                                 "args": {"item": item, "sha256": m["file"]["sha256"]},
                             },
                             write=True,
+                            cancelled=cancelled,
                             timeout=None,
                         )
                         if ack is not True:

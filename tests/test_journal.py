@@ -182,6 +182,30 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         m["file"]["path"] = "new/a"
         self.assertEqual(self.journal.begin(p), (op, None, [12]))
 
+    async def test_stop_during_cooldown_keeps_the_confirmed_upload_and_local_file(self):
+        client = self.client("normal")
+        p = dict(payload(), mode="upload")
+        p["members"][0]["file"] = {"path": "clip.mp4", "sha256": "0" * 64}
+        waiting, stopped = asyncio.Event(), asyncio.Event()
+        call = client._call
+
+        async def during_cleanup(request, **options):
+            if request["op"] == "cleanup":
+                client._defer(300)
+                waiting.set()
+            return await call(request, **options)
+
+        client._call = during_cleanup
+        task = asyncio.create_task(
+            client.deliver(self.journal, cleanup=True, cancelled=stopped.is_set, **p)
+        )
+        await asyncio.wait_for(waiting.wait(), 2)
+        stopped.set()
+        result = await asyncio.wait_for(task, 2)
+        self.assertEqual(result["retained"], [9])
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "send"])
+        self.assertEqual(list(self.journal.unresolved()), [])
+
     async def test_receipt_before_cleanup_and_failed_cleanup_is_safe(self):
         client = self.client("normal")
         p = payload()
