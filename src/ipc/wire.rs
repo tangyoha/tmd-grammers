@@ -25,6 +25,7 @@ pub const CAPS: &[&str] = &[
     "download",
     "cancel",
     "status",
+    "cooldown",
     "send",
     "cleanup",
 ];
@@ -47,6 +48,7 @@ struct Hello {
 pub(crate) struct Setup {
     pub epoch: String,
     pub binding: String,
+    pub cooldown: bool,
     pub(super) root: Root,
 }
 
@@ -122,6 +124,7 @@ pub(crate) async fn handshake(
     Ok(Setup {
         epoch: h.epoch,
         binding: binding(account.user_id, account.api_id),
+        cooldown: h.require.iter().any(|s| s == "cooldown"),
         root: Root::open(&h.root, profile)?,
     })
 }
@@ -220,11 +223,35 @@ impl Output {
         }
     }
 
+    // Unlike progress, the account deadline must reach the SDK before an
+    // affected request settles, even if the progress queue is full.
+    pub async fn cooldown(
+        &self,
+        sent: &mut tokio::time::Instant,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
+        if until > *sent {
+            *sent = until;
+            let ms = until
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000);
+            if ms > 0 {
+                self.send(self.encode(0, "cooldown", &ms)?).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn finish(&self, id: u64, value: Result<Value>) -> Result<()> {
         let frame = match value.and_then(|data| self.encode(id, "result", &data)) {
             Ok(frame) => frame,
             Err(code) => self.encode(id, "error", &code)?,
         };
+        self.send(frame).await
+    }
+
+    async fn send(&self, frame: Vec<u8>) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(5), self.tx.send(frame))
             .await
             .map_err(|_| "output_backpressure")?
@@ -235,6 +262,27 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cooldown_precedes_the_request_error_and_is_not_a_progress_frame() {
+        let (tx, mut rx) = channel::channel(2);
+        let out = Output {
+            tx,
+            epoch: "e".repeat(32),
+        };
+        let mut sent = tokio::time::Instant::now();
+        let until = sent + Duration::from_secs(601);
+        out.cooldown(&mut sent, until).await.unwrap();
+        out.cooldown(&mut sent, until).await.unwrap();
+        out.finish(5, Err("flood_wait")).await.unwrap();
+        let wait: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(wait["event"], "cooldown");
+        assert_eq!(wait["id"], 0);
+        assert_eq!(wait["data"], 601000);
+        let err: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(err["id"], 5);
+        assert_eq!(err["data"], "flood_wait");
+    }
     #[test]
     fn ready_reports_sender_limits_for_both_account_tiers() {
         for (premium, caption, text) in [(false, 1024, 4096), (true, 4096, 8192)] {

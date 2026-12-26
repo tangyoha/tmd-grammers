@@ -273,6 +273,31 @@ impl FilePool {
         self.shared.pause(seconds, None);
     }
 
+    pub fn cooldown_until(&self) -> Instant {
+        self.shared.state.lock().unwrap().paused_until
+    }
+
+    /// A new worker has to honor the saved margin, even after a short wait during login.
+    pub fn restart_at(&self) -> Instant {
+        let state = self.shared.state.lock().unwrap();
+        let until = state.paused_until;
+        let saved = state.cooldown.clone();
+        drop(state);
+        saved.map_or(until, |file| until.max(file.saved_until()))
+    }
+
+    /// A terminal wait still belongs to the account after this worker exits.
+    pub async fn cooldown_after(&self, previous: Instant) -> Instant {
+        loop {
+            let notified = self.shared.available.notified();
+            let until = self.cooldown_until();
+            if until > previous {
+                return until;
+            }
+            notified.await;
+        }
+    }
+
     pub async fn wait_ready(&self) -> Result<()> {
         loop {
             let notified = self.shared.available.notified();

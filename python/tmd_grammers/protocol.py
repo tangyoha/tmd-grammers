@@ -9,6 +9,7 @@ from .client import DownloadError, _error
 
 VERSION = 2
 LIMIT = 1 << 20
+FLOOD_ERRORS = ("flood_wait", "transport_flood")
 CAPS = frozenset(
     (
         "identity",
@@ -22,6 +23,7 @@ CAPS = frozenset(
         "download",
         "cancel",
         "status",
+        "cooldown",
         "send",
         "cleanup",
     )
@@ -122,7 +124,9 @@ async def _finish(operation, *, propagate=False):
 class Connection:
     """A process generation owns its reader, pending table and write order."""
 
-    def __init__(self):
+    def __init__(self, on_cooldown=None, on_failure=None):
+        self.on_cooldown = on_cooldown
+        self.on_failure = on_failure
         self.epoch = secrets.token_hex(16)
         self.proc = None
         self.reader = None
@@ -211,7 +215,10 @@ class Connection:
         except (OSError, asyncio.IncompleteReadError):
             raise PipeLost("pipe_lost") from None
         if isinstance(event, dict) and event.get("ok") is False:
-            raise UserError(_error(event))
+            code = _error(event)
+            if code in FLOOD_ERRORS and "cooldown_ms" in event:
+                self._cooldown(event["cooldown_ms"], exiting=True)
+            raise UserError(code)
         if (
             type(event) is not dict
             or event.get("epoch") != self.epoch
@@ -223,7 +230,16 @@ class Connection:
             raise UserError("protocol")
         return event
 
+    def _cooldown(self, ms, *, exiting=False):
+        if type(ms) is not int or not 0 < ms <= (2**32 + 1) * 1000:
+            raise UserError("protocol")
+        if self.on_cooldown:
+            self.on_cooldown(ms, exiting=exiting)
+
     def _fail(self, exc):
+        # A request may already be waiting outside the pending table.
+        if self.on_failure:
+            self.on_failure(exc)
         if not self.broken:
             self.broken = exc
             if self.proc and self.proc.stdin:
@@ -258,6 +274,9 @@ class Connection:
             while True:
                 event = await self._read()
                 number = event["id"]
+                if number == 0 and event["event"] == "cooldown":
+                    self._cooldown(event["data"])
+                    continue
                 if number not in self.pending:
                     raise UserError("unexpected_response")
                 future, progress = self.pending[number]

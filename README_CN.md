@@ -22,7 +22,7 @@
 
 **tmd-grammers** 让 Python 应用通过异步接口操作 Telegram 用户账号。一个 wheel 包含 Python SDK 和 Rust 引擎。引擎作为子进程常驻，多次请求共用一对标准输入输出管道，无需监听本地端口。
 
-**想按频道和消息号下载，或通过 Bot 发命令？** 请从 [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) 开始。主程序 3.0.0 候选版使用 `tmd-grammers 0.7.0`。以下说明适用于单独安装引擎或将它接入自己的程序。
+**想按频道和消息号下载，或通过 Bot 发命令？** 请从 [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader) 开始。以下说明适用于单独安装引擎或将它接入自己的程序。
 
 | 组件 | 负责的功能 |
 | --- | --- |
@@ -47,11 +47,11 @@
 3. 激活虚拟环境，运行以下命令。
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.0
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.2
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-确认 PyPI 已有 `0.7.0` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
+确认 PyPI 已有 `0.7.2` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
 
 ## 配置
 
@@ -126,7 +126,7 @@ if __name__ == "__main__":
 | `part_retries` / `session_replays` | 分片重试次数和协议层补发次数，分开统计 |
 | `flood_waits` / `cooldown_ms` | 账号累计等待次数和剩余冷却毫秒数 |
 
-进程重启会重置计数，已持久化的冷却时间仍然有效。SDK 在启动和恢复时都校验身份。只读请求和有校验的下载可以在断线后有限重试。发送过程中若管道中断，SDK 不会自动重发，请先核对目标消息。
+限流时，`UserClient.cooldown_seconds` 表示剩余等待秒数。SDK 保留待处理的查询与下载，到期后按需重建引擎，重新校验身份并复用已验证的分片。引擎重启会重置计数，已持久化的冷却时间仍然有效。发送过程中若管道中断，SDK 不会自动重发，请先核对目标消息。
 
 先停止下载器，再检查待核实操作。核对完成前保留原数据库和文件。
 

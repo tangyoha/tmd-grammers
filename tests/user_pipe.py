@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 
 mode = sys.argv[1]
@@ -56,6 +57,11 @@ if mode == "transient" and first:
 if mode == "network" and first:
     print(json.dumps(dict(ok=False, error="network")), flush=True)
     sys.exit(1)
+if mode == "startup_wait" and log.read_text().count("start") <= 4:
+    # The deadline can expire while the SDK is reaping this worker.
+    print(json.dumps({"ok": False, "error": "flood_wait", "cooldown_ms": 1}), flush=True)
+    time.sleep(0.04)
+    sys.exit(1)
 if mode == "silent":
     sys.stdin.buffer.read()
     sys.exit()
@@ -82,6 +88,46 @@ for line in sys.stdin.buffer:
     op = cmd["op"]
     args = cmd.get("args", {})
     mark(op)
+    if mode == "invalid_wait" and op == "read":
+        reply(0, True, "cooldown")
+        continue
+    if mode in ("fatal_during_wait", "fatal_after_reply"):
+        if op == "read":
+            reply(0, 600000, "cooldown")
+            reply(number, "flood_wait", "error")
+            if mode == "fatal_after_reply":
+                print(json.dumps({"ok": False, "error": "write_cooldown"}), flush=True)
+                sys.exit(1)
+            continue
+        if op == "status":
+            reply(number, {"download": None})
+            print(json.dumps({"ok": False, "error": "unauthorized"}), flush=True)
+            sys.exit(1)
+    if first and op in ("read", "download", "send"):
+        if mode in ("flood_exit", "flood_send", "flood_cancel"):
+            if op == "download":
+                reply(number, {"bytes": 2, "total": 4}, "progress")
+            delay = 3600000 if mode == "flood_cancel" else 150
+            reply(0, delay, "cooldown")
+            if op == "download":
+                reply(number, "flood_wait", "error")
+            print(json.dumps({"ok": False, "error": "flood_wait", "cooldown_ms": delay}), flush=True)
+            sys.exit(1)
+        if mode == "short_wait" and count < 2:
+            count += 1
+            reply(0, 80, "cooldown")
+            reply(number, "flood_wait", "error")
+            continue
+        if mode == "transport_wait":
+            print(json.dumps({"ok": False, "error": "transport_flood", "cooldown_ms": 130}), flush=True)
+            sys.exit(1)
+        if mode == "plain_error":
+            reply(number, "flood_wait", "error")
+            continue
+        if mode == "pending_read":
+            reply(0, 100, "cooldown")
+            reply(0, 400, "cooldown")
+            time.sleep(0.4)
     if mode == "multi":
         if op == "download":
             assert args["path"] not in transfers.values()

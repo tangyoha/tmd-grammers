@@ -22,7 +22,7 @@
 
 **tmd-grammers** gives Python applications an asynchronous interface to a Telegram user account. One wheel contains the Python SDK and a Rust worker. The worker stays running across requests and communicates with Python over private stdin and stdout pipes. It opens no local listening port.
 
-**Want to download files from a chat or a Bot command?** Start with [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader). Its 3.0.0 release candidate uses `tmd-grammers 0.7.0`. The instructions below are for installing or embedding the engine.
+**Want to download files from a chat or a Bot command?** Start with [Telegram Media Downloader](https://github.com/tangyoha/telegram_media_downloader). The instructions below are for installing or embedding the engine.
 
 | Component | Responsibilities |
 | --- | --- |
@@ -47,11 +47,11 @@ Use CPython **3.11–3.15** in a virtual environment. Choose the wheel for your 
 3. Activate your virtual environment and run the following commands.
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.0
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.2
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-Once `0.7.0` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
+Once `0.7.2` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
 
 ## Configuration
 
@@ -126,7 +126,7 @@ Call `await user.status(restart=False)` to inspect the existing worker without s
 | `part_retries` / `session_replays` | Part retries and protocol-level replays, counted separately |
 | `flood_waits` / `cooldown_ms` | Account wait events and remaining cooldown in milliseconds |
 
-Counters reset when the worker restarts. A persisted cooldown survives the restart. The SDK verifies identity on startup and recovery. It retries reads and verified downloads within a bounded budget. If the pipe breaks during a send, check the destination before retrying. The SDK does not replay that send automatically.
+`UserClient.cooldown_seconds` reports the remaining account wait. The SDK keeps pending reads and downloads, restarts the worker if necessary after the wait, verifies identity and resumes from verified parts. Counters reset when the worker restarts. The persisted cooldown survives the restart. If the pipe breaks during a send, check the destination before retrying. The SDK does not replay that send automatically.
 
 Stop the downloader before inspecting pending operations. Keep the original database and files until you have checked the target messages.
 

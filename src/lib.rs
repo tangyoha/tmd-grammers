@@ -51,6 +51,8 @@ pub fn classify(error: InvocationError) -> &'static str {
         InvocationError::Io(_) => "invalid_io",
         InvocationError::Transport(_) => "transport",
         InvocationError::Deserialize(_) => "protocol",
+        // The request gate rejected a queued connection before any RPC was sent.
+        InvocationError::Dropped("connection paused") => "flood_wait",
         InvocationError::Dropped(_) => "sender_dropped",
         InvocationError::InvalidDc => "invalid_dc",
         InvocationError::Authentication(_) => "dc_auth",
@@ -75,6 +77,14 @@ fn rpc_errors_use_fixed_public_categories() {
     assert_eq!(rpc(429, "RPC_CALL_FAIL"), "flood_wait");
     assert_eq!(rpc(401, "SENSITIVE_DETAILS"), "unauthorized");
     assert_eq!(rpc(404, "PRIVATE_DETAILS"), "rpc");
+    assert_eq!(
+        classify(InvocationError::Dropped("connection paused")),
+        "flood_wait"
+    );
+    assert_eq!(
+        classify(InvocationError::Dropped("offline")),
+        "sender_dropped"
+    );
 }
 
 #[test]
