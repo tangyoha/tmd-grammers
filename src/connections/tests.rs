@@ -145,3 +145,23 @@ async fn a_rejected_key_cannot_reappear_after_a_failed_refresh() {
     assert!(pool.remembered_key(dc).unwrap().is_none());
     assert_eq!(saves.lock().unwrap().as_slice(), &[(dc, false)]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_long_chat_list_waits_per_page_and_sends_keep_their_gap() {
+    let (client, session) = offline_client();
+    let mut pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    pool.set_continuous_rate(64).unwrap();
+    let start = Instant::now();
+    // 2000 chats are 20 pages.
+    for _ in 0..20 {
+        assert!(pool.query_rpc(|| async { Ok(()) }).await.is_ok());
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(6));
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let start = Instant::now();
+    for _ in 0..3 {
+        assert!(pool.control_rpc(|| async { Ok(()) }).await.is_ok());
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+}

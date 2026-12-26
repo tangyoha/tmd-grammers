@@ -2,7 +2,11 @@
 //! desktop-download owns every data socket, byte window and download queue.
 mod desktop;
 mod gate;
-use crate::{Result, classify, cooldown::Cooldown, pacing::Pacer};
+use crate::{
+    Result, classify,
+    cooldown::Cooldown,
+    pacing::{Pacer, QUERY_BURST},
+};
 use grammers_client::{
     Client, InvocationError,
     sender::{RequestGate, SenderPoolRunner},
@@ -355,11 +359,35 @@ impl FilePool {
         self.control_rpc_at(None, call).await
     }
 
+    /// The same gate for a read without side effects. A few of them may leave
+    /// together, so opening one link does not wait between its own queries.
+    pub(crate) async fn query_rpc<T, F>(
+        &self,
+        call: impl FnOnce() -> F,
+    ) -> std::result::Result<T, ControlError>
+    where
+        F: Future<Output = std::result::Result<T, InvocationError>>,
+    {
+        self.paced_rpc(None, QUERY_BURST, call).await
+    }
+
     /// A control call targets the primary login unless the caller explicitly
     /// selects a remote DC. Only a remote auth key can be repaired by import.
     pub(crate) async fn control_rpc_at<T, F>(
         &self,
         target: Option<i32>,
+        call: impl FnOnce() -> F,
+    ) -> std::result::Result<T, ControlError>
+    where
+        F: Future<Output = std::result::Result<T, InvocationError>>,
+    {
+        self.paced_rpc(target, 1, call).await
+    }
+
+    async fn paced_rpc<T, F>(
+        &self,
+        target: Option<i32>,
+        burst: u32,
         call: impl FnOnce() -> F,
     ) -> std::result::Result<T, ControlError>
     where
@@ -373,7 +401,7 @@ impl FilePool {
                 .lock()
                 .unwrap()
                 .pacer
-                .control_deadline(Instant::now());
+                .control_deadline(Instant::now(), burst);
             let Some(at) = at else { break };
             tokio::time::sleep_until(at).await;
         }

@@ -26,6 +26,8 @@ use tokio::{
 pub use topics::{Topic, TopicPage, TopicRequest};
 
 const MAX_DIALOGS: usize = 2000;
+// What upstream's dialog iterator asks for in one request.
+const DIALOG_PAGE: usize = 100;
 const MAX_PEERS: usize = 4096;
 
 pub fn canonical(value: &str) -> Result<i64> {
@@ -225,11 +227,16 @@ impl<'a> Account<'a> {
                 result => return result,
             }
         }
-        if id.kind() == PeerKind::Chat {
-            return self.by_ref(id.to_ambient_ref()).await;
+        // Ask Telegram once by number alone. Basic groups need no hash, and it
+        // may know this account's other chats too. An empty reply has no code
+        // of its own: upstream reports it as a dropped request.
+        match self.by_ref(id.to_ambient_ref()).await {
+            Err("channel_invalid" | "peer_not_resolved" | "rpc_bad_request" | "sender_dropped")
+                if id.kind() != PeerKind::Chat => {}
+            result => return result,
         }
-        // A fresh MemorySession has no usable hash for a numeric channel or
-        // private dialog. Scan once under a shared gate, never guess its hash.
+        // Only the chat list has the hash now. Read it once under a shared
+        // gate, never guess a hash.
         let mut scanned = self.scan.lock().await;
         if let Some(d) = self.cached(id) {
             return Ok(d);
@@ -238,12 +245,17 @@ impl<'a> Account<'a> {
             return Err("peer_not_resolved");
         }
         let mut dialogs = self.client.iter_dialogs();
-        for _ in 0..MAX_DIALOGS {
-            let item = self
-                .pool
-                .control_rpc(|| dialogs.next())
-                .await
-                .map_err(control_error)?;
+        for seen in 0..MAX_DIALOGS {
+            // The rest of a page is already in memory. Only a request to
+            // Telegram takes a turn.
+            let item = if seen.is_multiple_of(DIALOG_PAGE) {
+                self.pool
+                    .query_rpc(|| dialogs.next())
+                    .await
+                    .map_err(control_error)?
+            } else {
+                dialogs.next().await.map_err(crate::classify)?
+            };
             let Some(item) = item else { break };
             if let Ok(d) = Self::dialog(item.peer()).await {
                 let hit = d.reference.id == id;
