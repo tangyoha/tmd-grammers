@@ -1,9 +1,9 @@
 //! Anchor outputs in a checked directory underneath one caller-selected root.
 use crate::Result;
-#[cfg(any(test, windows))]
-use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
@@ -27,6 +27,53 @@ pub(super) struct Output {
     #[cfg(unix)]
     stable: PathBuf,
     _held: Vec<File>,
+}
+
+const META: &str = ".tdl-meta";
+
+/// Hold the checked metadata directory for the lifetime of receipt I/O.
+/// A read-only lookup on a pre-upgrade tree need not create anything.
+pub(super) struct Receipts {
+    dir: Option<(PathBuf, File)>,
+}
+
+impl Root {
+    pub(super) fn receipts(&self, create: bool) -> Result<Receipts> {
+        let path = self.path.join(META);
+        if !create {
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Receipts { dir: None }),
+                Ok(m) if m.is_dir() => (),
+                _ => return Err("unsafe_path"),
+            }
+        }
+        Ok(Receipts {
+            dir: Some(self.meta_dir(path, create)?),
+        })
+    }
+}
+
+impl Receipts {
+    pub(super) fn target(&self, legacy: &Path) -> Result<PathBuf> {
+        let (path, _dir) = self.dir.as_ref().ok_or("missing_receipt")?;
+        #[cfg(unix)]
+        unix::verify_dir(_dir, path)?;
+        #[cfg(target_os = "linux")]
+        let path = PathBuf::from(format!("/proc/self/fd/{}", _dir.as_raw_fd()));
+        Ok(path.join(legacy.file_name().ok_or("unsafe_path")?))
+    }
+
+    /// Fall back only on absence. A malformed or unsafe central entry must
+    /// never be bypassed by an older copy next to the media.
+    pub(super) fn open(&self, legacy: PathBuf, delete: bool) -> Result<Option<(File, PathBuf)>> {
+        if self.dir.is_some() {
+            let path = self.target(&legacy)?;
+            if let Some(file) = open_file(&path, delete)? {
+                return Ok(Some((file, path)));
+            }
+        }
+        Ok(open_file(&legacy, delete)?.map(|file| (file, legacy)))
+    }
 }
 
 fn component(s: &str) -> Result<()> {
@@ -112,6 +159,14 @@ mod tests {
             assert!(Root::open(&profile, &profile).is_err());
             assert!(root.output("../a", true).is_err());
             assert!(root.output("a//b", true).is_err());
+            assert!(root.output(".tdl-meta/fake", true).is_err());
+            assert!(root.output(".TDL-META/fake", true).is_err());
+            let meta = tmp.join("media/.tdl-meta");
+            fs::write(&meta, b"private").unwrap();
+            assert!(root.receipts(false).is_err());
+            assert!(root.receipts(true).is_err());
+            assert_eq!(fs::read(&meta).unwrap(), b"private");
+            fs::remove_file(meta).unwrap();
             let out = root.output("sub/A.mp4", true).unwrap();
             fs::write(&out.path, b"x").unwrap();
             assert!(regular(&out.path).unwrap().is_some());
@@ -131,6 +186,10 @@ mod tests {
         let profile = tmp.join("profile");
         fs::create_dir_all(&profile).unwrap();
         let root = Root::open(&tmp.join("media"), &profile).unwrap();
+        symlink(&profile, tmp.join("media/.tdl-meta")).unwrap();
+        assert!(root.receipts(false).is_err());
+        assert!(root.receipts(true).is_err());
+        assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
         symlink(&profile, tmp.join("media/escape")).unwrap();
         assert!(root.output("escape/x", true).is_err());
         let out = root.output("leaf", true).unwrap();

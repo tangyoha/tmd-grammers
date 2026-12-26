@@ -14,7 +14,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use tdl_rust::transfer::final_path as handle_path;
 
-fn dir(path: &Path) -> Result<File> {
+fn dir(path: &Path, create: bool) -> Result<File> {
+    if create
+        && let Err(err) = fs::create_dir(path)
+        && err.kind() != ErrorKind::AlreadyExists
+    {
+        return Err("create_directory");
+    }
     let handle = OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -31,13 +37,7 @@ fn dir(path: &Path) -> Result<File> {
 fn descend(path: &mut PathBuf, s: &str, create: bool) -> Result<File> {
     component(s)?;
     path.push(s);
-    if create
-        && let Err(err) = fs::create_dir(&*path)
-        && err.kind() != ErrorKind::AlreadyExists
-    {
-        return Err("create_directory");
-    }
-    dir(path)
+    dir(path, create)
 }
 
 impl Root {
@@ -73,6 +73,20 @@ impl Root {
         Ok(Self { path, _held: held })
     }
 
+    pub(super) fn meta_dir(&self, path: PathBuf, create: bool) -> Result<(PathBuf, File)> {
+        let held = dir(&path, create)?;
+        let actual = handle_path(&held)?;
+        if actual.parent() != Some(self.path.as_path())
+            || !actual
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(META))
+        {
+            return Err("unsafe_path");
+        }
+        Ok((actual, held))
+    }
+
     pub fn output(&self, relative: &str, create: bool) -> Result<Output> {
         if relative.len() > 8192 || relative.split('/').count() > 64 {
             return Err("unsafe_path");
@@ -90,6 +104,12 @@ impl Root {
             if !path.starts_with(&self.path) {
                 return Err("unsafe_path");
             }
+            // A short name can resolve to a reserved directory on NTFS.
+            component(
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or("unsafe_path")?,
+            )?;
             held.push(handle);
         }
         path.push(name);
