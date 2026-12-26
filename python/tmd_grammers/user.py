@@ -268,8 +268,9 @@ class UserClient:
             self._hello["proxy"] = self.proxy
         self._start_timeout = start_timeout
         self._life = asyncio.Lock()
-        # Same number as QUERIES in the engine.
-        self._queries = asyncio.Semaphore(12)
+        # Same number as QUERIES in the engine. With four transfers, one send
+        # and four controls it fills the sixteen requests a connection holds.
+        self._queries = asyncio.Semaphore(7)
         self._topic_windows = OrderedDict()
         self._slots = 4 if schedule == "priority" else 1
         self._outputs = set()
@@ -691,8 +692,12 @@ class UserClient:
     async def permissions(self, chat, member):
         return await self._query("permissions", peer=peer(chat), member=peer(member))
 
-    @staticmethod
-    def _download_target(chat, message_id, media_id, size):
+    def item(self, chat, message_id, media_id, size, output):
+        target = Path(os.path.abspath(output))
+        try:
+            relative = target.relative_to(self.root).as_posix()
+        except ValueError:
+            raise ValueError("unsafe_path") from None
         if (
             type(size) is not int
             or not 0 < size <= 8 * 2**30
@@ -706,40 +711,8 @@ class UserClient:
             message_id=_positive(message_id),
             media_id=media_id,
             size=size,
+            path=relative,
         )
-
-    def item(self, chat, message_id, media_id, size, output):
-        target = Path(os.path.abspath(output))
-        try:
-            relative = target.relative_to(self.root).as_posix()
-        except ValueError:
-            raise ValueError("unsafe_path") from None
-        return dict(self._download_target(chat, message_id, media_id, size), path=relative)
-
-    async def prepare_download(self, chat, message_id, media_id, size):
-        """Submit an optional hint for a previously resolved single message.
-
-        True means submitted, not connected. Never start or restart the worker,
-        wait for Telegram, or use the last available IPC slots for a hint.
-        """
-        c = self._connection
-        if (
-            self._closed.is_set() or self._fatal or not c or not c.alive
-            or c.prepare_min_bytes is None or c.pending or c.lock.locked()
-        ):
-            return False
-        args = self._download_target(chat, message_id, media_id, size)
-        if size < c.prepare_min_bytes:
-            return False
-        try:
-            # The reader owns the optional reply, exactly as for a caller
-            # that stopped waiting for a control response.
-            _, _, interrupted = await c.submit({"op": "prepare_download", "args": args})
-        except UserError:
-            return False
-        if interrupted:
-            raise asyncio.CancelledError
-        return True
 
     def _wake_transfers(self):
         if self._changed is not None:

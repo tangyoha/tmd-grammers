@@ -221,18 +221,6 @@ impl<H: Host> File<'_, H> {
             .max(1)
     }
     pub async fn read(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
-        self.read_pending(offset, length, self.total.saturating_sub(offset))
-            .await
-    }
-
-    /// The writer knows which checkpoint blocks survived verification. A low
-    /// offset by itself does not imply the rest of the file still needs I/O.
-    pub async fn read_pending(
-        &self,
-        offset: u64,
-        length: usize,
-        remaining: u64,
-    ) -> Result<Vec<u8>> {
         if !offset.is_multiple_of(PART as u64)
             || length == 0
             || length > 4 * PART
@@ -251,11 +239,10 @@ impl<H: Host> File<'_, H> {
             .acquire_many(n as u32)
             .await
             .map_err(|_| Error::Cancelled)?;
-        let large = remaining.min(self.total) >= crate::LARGE_FILE;
         let result = if n == 1 {
-            self.piece(offset, large).await
+            self.piece(offset).await
         } else {
-            try_join_all((0..n).map(|i| self.piece(offset + (i * PART) as u64, large)))
+            try_join_all((0..n).map(|i| self.piece(offset + (i * PART) as u64)))
                 .await
                 .map(|parts| parts.concat())
         };
@@ -383,7 +370,7 @@ impl<H: Host> File<'_, H> {
         }
         Ok(Answer::Bytes(buf))
     }
-    async fn piece(&self, offset: u64, large: bool) -> Result<Vec<u8>> {
+    async fn piece(&self, offset: u64) -> Result<Vec<u8>> {
         let hub = &self.engine.hub;
         let mut recovery = Recovery::default();
         let mut fresh = true;
@@ -397,7 +384,7 @@ impl<H: Host> File<'_, H> {
                         v.source.route.zone,
                         offset,
                         fresh,
-                        large && v.cdn.is_none(),
+                        self.total >= crate::LARGE_FILE && v.cdn.is_none(),
                         || Arc::ptr_eq(&self.current.borrow(), &v),
                     )
                     .await?;

@@ -114,11 +114,8 @@ impl Reader<'_, '_> {
     pub fn workers(&self, block: usize) -> usize {
         self.0.workers(block)
     }
-    pub async fn read(&self, offset: u64, len: usize, remaining: u64) -> Result<Vec<u8>> {
-        self.0
-            .read_pending(offset, len, remaining)
-            .await
-            .map_err(file_error)
+    pub async fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.0.read(offset, len).await.map_err(file_error)
     }
     pub fn retries(&self) -> u32 {
         self.0.retries()

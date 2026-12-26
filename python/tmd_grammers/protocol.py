@@ -135,7 +135,6 @@ class Connection:
         self._controls = asyncio.Semaphore(4)
         self._reaper = None
         self.binding = None
-        self.prepare_min_bytes = None
 
     @property
     def alive(self):
@@ -185,14 +184,6 @@ class Connection:
             isinstance(k, str) for k in data["capabilities"]
         ) or not CAPS.issubset(data["capabilities"]):
             raise UserError("missing_capability")
-        # Optional on IPC v2. Older workers retain the ordinary download path.
-        threshold = data.get("prepare_min_bytes")
-        if (
-            "prepare_download" in data["capabilities"]
-            and type(threshold) is int
-            and threshold > 0
-        ):
-            self.prepare_min_bytes = threshold
         identity = data.get("identity")
         if not isinstance(identity, dict) or identity.get("kind") != "private":
             raise UserError("identity_mismatch")

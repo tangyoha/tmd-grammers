@@ -99,7 +99,7 @@ impl Pacer {
         None
     }
 
-    /// Reads without side effects keep their own clock, so a long scan never
+    /// Lookups and upload parts keep their own clock, so a long scan never
     /// holds back a send. After Telegram asked for a wait, both share the
     /// stricter clock again.
     pub(crate) fn query_deadline(&mut self, now: Instant) -> Option<Instant> {

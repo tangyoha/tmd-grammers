@@ -65,14 +65,14 @@ reply(
         max_bytes=hello["max_bytes"],
         identity=identity,
         binding=("b" if not first and mode == "changed_api" else "a") * 64,
-        capabilities=[] if mode == "old" else hello["require"] + (["prepare_download"] if mode == "prepare" else []),
-        prepare_min_bytes=16 << 20,
+        capabilities=[] if mode == "old" else hello["require"],
     ),
     "ready",
 )
 active = None
 transfers = {}
 held_status = []
+unanswered = set()
 count = 0
 last = 0
 for line in sys.stdin.buffer:
@@ -83,10 +83,6 @@ for line in sys.stdin.buffer:
     op = cmd["op"]
     args = cmd.get("args", {})
     mark(op)
-    if mode == "prepare" and op == "prepare_download":
-        assert args == dict(peer="-1000123456789", message_id=41, media_id="document:74", size=16 << 20)
-        delayed = number
-        continue
     if mode == "multi":
         if op == "download":
             assert args["path"] not in transfers.values()
@@ -103,11 +99,15 @@ for line in sys.stdin.buffer:
         if op == "cancel":
             target = args["target"]
             reply(number, {"accepted": target in transfers})
-            if transfers.pop(target, None) is not None:
+            if transfers.pop(target, None) is not None or target in unanswered:
+                unanswered.discard(target)
                 reply(target, "cancelled", "error")
             continue
+        if op in ("read", "send"):
+            unanswered.add(number)
+            continue
         if op == "shutdown":
-            for target in transfers:
+            for target in [*transfers, *unanswered]:
                 reply(target, "cancelled", "error")
     if op == "shutdown":
         if active:
@@ -115,8 +115,6 @@ for line in sys.stdin.buffer:
         reply(number, True)
         break
     if op == "ping":
-        if mode == "prepare":
-            reply(delayed, True)
         reply(number, True)
     elif op == "status":
         if mode == "burst" and active:

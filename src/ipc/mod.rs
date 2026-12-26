@@ -4,7 +4,6 @@ mod delivery;
 mod download;
 mod engine;
 mod paths;
-mod prepare;
 pub(super) mod probe;
 #[cfg(windows)]
 pub(crate) mod repair;
@@ -67,7 +66,6 @@ enum Command {
     Shutdown,
     Cancel { target: u64 },
     Read(Query),
-    PrepareDownload(prepare::Target),
     Download(download::Item),
     Send(tdl_rust::user::delivery::Send),
     Cleanup(delivery::Cleanup),
@@ -85,7 +83,7 @@ struct Service<'a> {
     peer_cache_error: std::cell::Cell<bool>,
     budget: queue::RetryBudget,
     paths: download::Reservations,
-    hints: prepare::Hints,
+    hints: download::Hints,
     cleanup_pending: std::cell::Cell<u64>,
 }
 
@@ -109,12 +107,11 @@ impl Service<'_> {
             Query::Messages { peer, ids } => {
                 let d = user.resolve(&peer).await?;
                 let rows = user.messages(&d, &ids).await?;
-                if let ([id], [row]) = (&ids[..], &rows[..]) {
-                    let media = row
-                        .as_ref()
-                        .filter(|m| !m.unsupported)
-                        .and_then(|m| m.media.as_ref());
-                    self.hints.observe(&d.chat.id, *id, media);
+                // Only a lookup of one message comes right before its download.
+                if let [Some(row)] = &rows[..]
+                    && let Some(media) = &row.media
+                {
+                    self.hints.observe(media);
                 }
                 json!(rows)
             }
@@ -187,10 +184,6 @@ impl Service<'_> {
                         let id=frame.id;
                         match frame.request {
                             Command::Ping=>self.out.finish(id,Ok(json!(true))).await?,
-                            Command::PrepareDownload(target)=>{
-                                let started = self.prepare_download(&target);
-                                self.out.finish(id, Ok(json!(started))).await?;
-                            }
                             Command::Status=>{
                                 if let Err(reason)=self.user.pool.check_session() {
                                     self.out.finish(id,Err(reason)).await?;
@@ -237,8 +230,9 @@ impl Service<'_> {
 
 /// The SDK uses the same number. A lookup may wait for the chat list, and must
 /// not keep other links out. Pacing, not this number, limits the request rate.
-/// With four transfers it fits the sixteen frames reserved for results.
-const QUERIES: usize = 12;
+/// The SDK holds sixteen requests at most: these, four transfers, one send and
+/// four controls.
+const QUERIES: usize = 7;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Kind {

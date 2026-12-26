@@ -203,24 +203,6 @@ class UserPipeTests(CheckedLoop):
         client = UserClient(self.root, connections=2)
         self.assertEqual((client.schedule, client.connections), ("priority", 2))
 
-    async def test_preparation_is_optional_never_starts_a_worker_or_waits_for_the_network(self):
-        target = (*self.job[:3], 16 << 20)
-        client = self.client("prepare")
-        self.assertFalse(await client.prepare_download(*target))
-        self.assertFalse(self.log.exists())
-        await client.start()
-        self.assertFalse(await client.prepare_download(*self.job[:-1]))
-        # This peer withholds its answer until the next ping.
-        self.assertTrue(await asyncio.wait_for(client.prepare_download(*target), 1))
-        self.assertTrue(await client.ping())
-        await client.close()
-        self.assertFalse(await client.prepare_download(*target))
-        previous = self.client("cancel")
-        await previous.start()
-        self.assertFalse(await previous.prepare_download(*target))
-        self.assertTrue(await previous.ping())
-        self.assertEqual(self.log.read_text().splitlines().count("prepare_download"), 1)
-
     async def test_priority_slots_order_duplicate_and_queued_cancel(self):
         client = self.client("multi")
         await client.start()
@@ -435,6 +417,27 @@ class UserPipeTests(CheckedLoop):
             self.assertEqual(await asyncio.wait_for(client.resolve_chat("me"), 1), "me")
             listed.set()
             self.assertEqual(len(await asyncio.gather(*waiting)), 4)
+
+    async def test_full_lookups_and_transfers_leave_room_for_a_send_and_controls(self):
+        client = self.client("multi")
+        await client.start()
+        # This worker never answers a lookup. More of them than may run at once.
+        work = [asyncio.create_task(client.resolve_chat(-1001234567890 - i)) for i in range(20)]
+        started = [asyncio.Event() for _ in range(4)]
+        for event in started:
+            path = self.root / str(len(work))
+            work.append(asyncio.create_task(
+                client.download(*self.job[:-1], path, progress=lambda *_, e=event: e.set())
+            ))
+        try:
+            await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started)), 5)
+            await client._connection.submit({"op": "send"})
+            controls = (client.status() for _ in range(4))
+            await asyncio.wait_for(asyncio.gather(*controls), 5)
+        finally:
+            for task in work:
+                task.cancel()
+            await asyncio.gather(*work, return_exceptions=True)
 
     async def test_restart_with_different_user_is_rejected(self):
         client = self.client("changed")

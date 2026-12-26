@@ -163,14 +163,13 @@ async fn cancelling_the_first_read_interrupts_an_unfinished_preparation() {
 }
 
 #[tokio::test]
-async fn start_window_depends_on_the_remaining_media_and_respects_both_caps() {
+async fn start_window_depends_on_the_file_size_and_respects_both_caps() {
     let large = 16 << 20;
-    for (size, offset, links, requests, slots, depth, admitted) in [
-        (large - 1, 0, 8, 128, 1, 4, 4),
-        (large, 0, 8, 128, 4, 8, 32),
-        (large, PART as u64, 8, 128, 1, 4, 4),
-        (large, 0, 2, 128, 2, 4, 8),
-        (large, 0, 4, 7, 4, 2, 7),
+    for (size, links, requests, slots, depth, admitted) in [
+        (large - 1, 8, 128, 1, 4, 4),
+        (large, 8, 128, 4, 8, 32),
+        (large, 2, 128, 2, 4, 8),
+        (large, 4, 7, 4, 2, 7),
     ] {
         let mut config = Config::new(1, None);
         config.max_sessions = links;
@@ -181,7 +180,7 @@ async fn start_window_depends_on_the_remaining_media_and_respects_both_caps() {
         // Poll one batch without running the sockets: no success or timeout
         // feedback can influence the initial allocation.
         let mut reads = Box::pin(tokio::task::unconstrained(try_join_all(
-            (0..40).map(|n| f.read(offset + n * PART as u64, PART)),
+            (0..40).map(|n| f.read(n * PART as u64, PART)),
         )));
         assert!(futures_util::poll!(&mut reads).is_pending());
         let s = e.snapshot();
@@ -192,16 +191,6 @@ async fn start_window_depends_on_the_remaining_media_and_respects_both_caps() {
         drop(reads);
         assert_eq!(e.active_requests(), 0);
     }
-}
-
-#[tokio::test]
-async fn a_sparse_checkpoint_with_a_hole_at_zero_does_not_launch_four_links() {
-    let e = Engine::new(Config::new(1, None), guard()).unwrap();
-    let host = Local("127.0.0.1:1".parse().unwrap());
-    let f = e.open(&host, 1, 0, description(1 << 30)).await.unwrap();
-    let mut read = Box::pin(f.read_pending(0, PART, PART as u64));
-    assert!(futures_util::poll!(&mut read).is_pending());
-    assert_eq!(e.window_bytes(), 4 * PART);
 }
 
 #[tokio::test]
