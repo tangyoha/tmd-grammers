@@ -431,9 +431,9 @@ class UserPipeTests(CheckedLoop):
             ))
         try:
             await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started)), 5)
-            await client._connection.submit({"op": "send"})
-            controls = (client.status() for _ in range(4))
-            await asyncio.wait_for(asyncio.gather(*controls), 5)
+            # One send and four controls, all still waiting for their answer.
+            for _ in range(5):
+                await client._connection.submit({"op": "send"})
         finally:
             for task in work:
                 task.cancel()

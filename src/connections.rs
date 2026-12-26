@@ -355,7 +355,7 @@ impl FilePool {
         self.control_rpc_at(None, call).await
     }
 
-    /// The same gate for a read without side effects. A few of them may leave
+    /// The same gate for lookups and upload parts. A few of them may leave
     /// together, so opening one link does not wait between its own queries.
     pub(crate) async fn query_rpc<T, F>(
         &self,
