@@ -400,6 +400,24 @@ class UserPipeTests(CheckedLoop):
         self.assertEqual([r["id"] for r in results], ["41"] * 4)
         self.assertEqual(self.log.read_text().count("start"), 2)
 
+    async def test_lookups_that_wait_leave_room_for_other_links(self):
+        client = self.client("normal")
+        listed = asyncio.Event()
+
+        async def call(request):
+            if request["args"]["peer"] != "me":
+                await listed.wait()
+            return request["args"]["peer"]
+
+        with patch.object(client, "_call", side_effect=call):
+            waiting = [
+                asyncio.create_task(client.resolve_chat(-1001234567890 - i)) for i in range(4)
+            ]
+            await asyncio.sleep(0)
+            self.assertEqual(await asyncio.wait_for(client.resolve_chat("me"), 1), "me")
+            listed.set()
+            self.assertEqual(len(await asyncio.gather(*waiting)), 4)
+
     async def test_restart_with_different_user_is_rejected(self):
         client = self.client("changed")
         results = await asyncio.gather(

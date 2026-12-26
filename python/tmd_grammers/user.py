@@ -268,7 +268,8 @@ class UserClient:
             self._hello["proxy"] = self.proxy
         self._start_timeout = start_timeout
         self._life = asyncio.Lock()
-        self._queries = asyncio.Semaphore(4)
+        # Same number as QUERIES in the engine.
+        self._queries = asyncio.Semaphore(12)
         self._topic_windows = OrderedDict()
         self._slots = 4 if schedule == "priority" else 1
         self._outputs = set()
