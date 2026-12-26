@@ -37,7 +37,13 @@ struct Account {
     dc: DcOption,
 }
 
-async fn run(mut req: Request, startup_stage: &mut Option<&'static str>) -> Result<Option<Value>> {
+#[derive(Default)]
+struct Failure {
+    stage: Option<&'static str>,
+    cooldown: Option<tokio::time::Instant>,
+}
+
+async fn run(mut req: Request, failure: &mut Failure) -> Result<Option<Value>> {
     let path = req.workdir.join(cli::SESSION);
     #[cfg(windows)]
     let protected = fs::read(&path).map_err(|_| "read_session")?;
@@ -49,14 +55,14 @@ async fn run(mut req: Request, startup_stage: &mut Option<&'static str>) -> Resu
         return Err("session_mismatch");
     }
     let setup = ipc::handshake(&account, &req.workdir, &mut req.proxy_url).await?;
-    serve_account(req, account, Some(setup), startup_stage).await
+    serve_account(req, account, Some(setup), failure).await
 }
 
 async fn serve_account(
     req: Request,
     account: Account,
     setup: Option<ipc::Setup>,
-    startup_stage: &mut Option<&'static str>,
+    failure: &mut Failure,
 ) -> Result<Option<Value>> {
     let max_links = req.connections;
     let mut data = SessionData {
@@ -90,7 +96,15 @@ async fn serve_account(
         req.proxy_url.clone(),
         max_links,
     )?;
-    files.protect_session(&req.workdir, &mut pool.runner)?;
+    let protected = files.protect_session(&req.workdir, &mut pool.runner);
+    // A saved wait can exceed the SDK's startup timeout. Hand it back before
+    // dialing, keeping the same validated profile and binding on the next open.
+    let until = files.cooldown_until();
+    if setup.as_ref().is_some_and(|s| s.cooldown) && until > tokio::time::Instant::now() {
+        failure.cooldown = Some(until);
+        return Err("flood_wait");
+    }
+    protected?;
     files.set_continuous_rate(64)?;
     if let Some((cache, _)) = &cache {
         cache.restore_salts(files.salts());
@@ -99,16 +113,17 @@ async fn serve_account(
     let initial = pool.runner.watch_first_setup();
     let _runner = tokio::spawn(pool.runner.run());
     let identity = tokio::time::timeout(Duration::from_secs(60), client.get_me()).await;
-    *startup_stage = Some(match *initial.borrow() {
+    failure.stage = Some(match *initial.borrow() {
         "connected" => "get_me",
         label => label,
     });
+    failure.cooldown = Some(files.restart_at());
     files.check_session()?;
     let me = identity.map_err(|_| "login_timeout")?.map_err(classify)?;
     if me.is_bot() || me.id().bare_id() != Some(account.user_id) {
         return Err("identity_mismatch");
     }
-    *startup_stage = None;
+    failure.stage = None;
     let persistence = cache.as_ref().map(|(cache, _)| cache.clone());
     let files = match cache {
         Some((cache, loaded)) => {
@@ -125,13 +140,15 @@ async fn serve_account(
     }
 
     let user = tdl_rust::user::Account::new(&client, &files, &session, me).await?;
-    ipc::serve(
+    let result = ipc::serve(
         user,
         setup.ok_or("missing_handshake")?,
         &req,
         persistence.as_ref(),
     )
-    .await?;
+    .await;
+    failure.cooldown = Some(files.restart_at());
+    result?;
     Ok(None)
 }
 
@@ -150,7 +167,7 @@ async fn main() -> std::process::ExitCode {
             );
         }
     }));
-    let mut startup_stage = None;
+    let mut failure = Failure::default();
     let result = async {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if let [mode] = args.as_slice()
@@ -188,7 +205,7 @@ async fn main() -> std::process::ExitCode {
         let Some((req, _lock)) = cli::parse(args)? else {
             return Ok(None);
         };
-        run(req, &mut startup_stage).await
+        run(req, &mut failure).await
     }
     .await;
     match result {
@@ -201,8 +218,15 @@ async fn main() -> std::process::ExitCode {
         Err("output" | "output_backpressure") => std::process::ExitCode::FAILURE,
         Err(error) => {
             let mut response = json!({"ok": false, "error": error});
-            if let Some(stage) = startup_stage {
+            if let Some(stage) = failure.stage {
                 response["startup_stage"] = json!(stage);
+            }
+            if matches!(error, "flood_wait" | "transport_flood")
+                && let Some(until) = failure.cooldown
+                && let Some(left) = until.checked_duration_since(tokio::time::Instant::now())
+                && !left.is_zero()
+            {
+                response["cooldown_ms"] = json!(left.as_nanos().div_ceil(1_000_000));
             }
             println!("{response}");
             std::process::ExitCode::FAILURE
@@ -261,14 +285,14 @@ mod tests {
                     sock.read_exact(&mut vec![0; n - 4]).await.unwrap();
                 }
             };
-            let mut failed_at = None;
+            let mut failure = Failure::default();
             let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(serve_account(req, account, None, &mut failed_at), peer)
+                tokio::join!(serve_account(req, account, None, &mut failure), peer)
             })
             .await
             .unwrap();
             assert_eq!(result, Err("network"));
-            assert_eq!(failed_at, Some(expected));
+            assert_eq!(failure.stage, Some(expected));
         }
         // No login or session was written on any of these failures.
         fs::remove_dir(scratch).unwrap();

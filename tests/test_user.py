@@ -362,6 +362,7 @@ class UserPipeTests(CheckedLoop):
             ("old", "missing_capability"),
             ("stale", "protocol"),
             ("oversize", "protocol"),
+            ("invalid_wait", "protocol"),
         ]
         for mode, code in cases:
             client = self.client(mode)
@@ -399,6 +400,99 @@ class UserPipeTests(CheckedLoop):
         results = await asyncio.gather(*(client.resolve_chat("me") for _ in range(4)))
         self.assertEqual([r["id"] for r in results], ["41"] * 4)
         self.assertEqual(self.log.read_text().count("start"), 2)
+
+    async def wait_for_cooldown(self, client):
+        for _ in range(200):
+            if client.cooldown_seconds:
+                return
+            await asyncio.sleep(0.01)
+        self.fail("worker did not announce a cooldown")
+
+    async def test_flood_recovers_download_and_queued_link_once(self):
+        client = self.client("flood_exit")
+        seen = asyncio.Event()
+        job = asyncio.create_task(client.download(*self.job, progress=lambda *_: seen.set()))
+        await asyncio.wait_for(seen.wait(), 2)
+        await self.wait_for_cooldown(client)
+        self.assertEqual(client.cooldown_seconds, 1)
+        links = [client.resolve_chat("me") for _ in range(4)]
+        result, *rows = await asyncio.wait_for(asyncio.gather(job, *links), 5)
+        self.assertEqual((result.path.read_bytes(), result.reused_bytes), (b"safe", 2))
+        self.assertEqual([row["id"] for row in rows], ["41"] * 4)
+        self.assertEqual(client.cooldown_seconds, 0)
+        events = self.log.read_text().splitlines()
+        self.assertEqual(events[:3], ["start", "download", "start"])
+        self.assertEqual(events.count("start"), 2)
+        self.assertEqual(events.count("download"), 2)
+
+    async def test_repeated_read_waits_keep_the_healthy_worker(self):
+        client = self.client("short_wait")
+        await client.start()
+        start = asyncio.get_running_loop().time()
+        self.assertEqual((await asyncio.wait_for(client.resolve_chat("me"), 3))["id"], "41")
+        self.assertGreaterEqual(asyncio.get_running_loop().time() - start, 0.15)
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "read", "read", "read"])
+
+    async def test_overlapping_waits_do_not_spend_the_pending_query_timeout(self):
+        client = self.client("pending_read")
+        result = await client._call(
+            {"op": "read", "args": {"method": "identity"}},
+            timeout=0.1,
+            cancelled=lambda: False,
+        )
+        self.assertEqual(result["id"], "41")
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "read"])
+
+    async def test_transport_flood_restarts_after_deadline(self):
+        client = self.client("transport_wait")
+        self.assertEqual((await asyncio.wait_for(client.resolve_chat("me"), 4))["id"], "41")
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "read", "start", "read"])
+
+    async def test_startup_waits_do_not_consume_the_crash_budget(self):
+        client = self.client("startup_wait")
+        self.assertEqual((await asyncio.wait_for(client.start(), 4))["id"], "41")
+        self.assertEqual(self.log.read_text().splitlines(), ["start"] * 5)
+
+    async def test_crashes_still_obey_the_restart_budget(self):
+        client = self.client("crash")
+        for _ in range(2):
+            with self.assertRaises(PipeLost):
+                await client.resolve_chat("me")
+        with self.assertRaisesRegex(UserError, "restart_budget"):
+            await client.resolve_chat("me")
+        self.assertEqual(self.log.read_text().splitlines().count("start"), 4)
+
+    async def test_cancel_during_long_flood_does_not_restart(self):
+        client = self.client("flood_cancel")
+        stop = asyncio.Event()
+        seen = asyncio.Event()
+        job = asyncio.create_task(client.download(
+            *self.job, progress=lambda *_: seen.set(), cancelled=stop.is_set
+        ))
+        await asyncio.wait_for(seen.wait(), 2)
+        await self.wait_for_cooldown(client)
+        stop.set()
+        with self.assertRaises(DownloadCancelled):
+            await asyncio.wait_for(job, 2)
+        self.assertGreater(client.cooldown_seconds, 300)
+        pending = asyncio.create_task(client.resolve_chat("me"))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(client.close(), 2)
+        with self.assertRaisesRegex(UserError, "closed"):
+            await asyncio.wait_for(pending, 2)
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "download"])
+
+    async def test_worker_flood_cannot_confirm_or_replay_dispatched_send(self):
+        client = self.client("flood_send")
+        with self.assertRaises(SendUnknown):
+            await client._call({"op": "send", "args": {}}, write=True)
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "send"])
+
+    async def test_plain_error_without_deadline_does_not_spin(self):
+        client = self.client("plain_error")
+        with self.assertRaisesRegex(UserError, "flood_wait"):
+            await asyncio.wait_for(client.resolve_chat("me"), 2)
+        self.assertEqual(self.log.read_text().splitlines(), ["start", "read"])
 
     async def test_restart_with_different_user_is_rejected(self):
         client = self.client("changed")

@@ -7,6 +7,45 @@ fn offline_client() -> (Client, Arc<MemorySession>) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cooldown_notifications_follow_only_extensions_even_when_the_worker_stops() {
+    let (client, session) = offline_client();
+    let pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    let now = Instant::now();
+    pool.pause(40);
+    let first = pool.cooldown_after(now).await;
+    assert_eq!(first, now + Duration::from_secs(40));
+    pool.pause(20);
+    let (longer, ()) = tokio::join!(pool.cooldown_after(first), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        pool.pause(600);
+    });
+    assert_eq!(longer, now + Duration::from_secs(602));
+    assert_eq!(pool.check_session(), Err("flood_wait"));
+    pool.shared.authorization_lost();
+    assert_eq!(pool.check_session(), Err("unauthorized"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn fatal_wait_matches_the_saved_restart_deadline_and_does_not_hide_a_failed_save() {
+    let dir = std::env::temp_dir().join(format!("tmd-flood-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (client, session) = offline_client();
+    let mut runner = grammers_client::SenderPool::new(session.clone(), 1).runner;
+    let mut pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    pool.protect_session(&dir, &mut runner).unwrap();
+    let now = Instant::now();
+    pool.pause(20);
+    assert_eq!(pool.cooldown_until(), now + Duration::from_secs(20));
+    assert_eq!(pool.restart_at(), now + Duration::from_secs(21));
+    pool.pause(600);
+    assert_eq!(pool.restart_at(), now + Duration::from_secs(601));
+    std::fs::write(dir.join("grammers-cooldown-ms.pending"), "1\n").unwrap();
+    pool.pause(800);
+    assert_eq!(pool.check_session(), Err("write_cooldown"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn retry_sleep_is_interrupted_by_a_late_wire_warning() {
     let (client, session) = offline_client();
     let pool = FilePool::new(client, session, 1, None, 1).unwrap();

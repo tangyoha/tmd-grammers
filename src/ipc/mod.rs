@@ -136,7 +136,7 @@ impl Service<'_> {
         (id, result)
     }
 
-    async fn dispatch(&self, epoch: &str, binding: &str) -> Result<()> {
+    async fn dispatch(&self, epoch: &str, binding: &str, cooldown: bool) -> Result<()> {
         let mut input = wire::input();
         let mut last = 0u64;
         let mut activity = Activity {
@@ -148,6 +148,8 @@ impl Service<'_> {
         let mut idle = tokio::time::interval(Duration::from_secs(20));
         idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut closing = None;
+        let pool = self.user.pool;
+        let mut announced = tokio::time::Instant::now();
         self.out.ready(&self.user.me.chat, binding)?;
         // On a broken pipe, cancel and drain the futures before dropping
         // directory guards or the profile lock. Writes are never replayed.
@@ -158,10 +160,20 @@ impl Service<'_> {
                 {
                     return self.out.finish(id, Ok(json!(true))).await;
                 }
+                if running.is_empty() {
+                    pool.check_session()?;
+                }
                 tokio::select! {
                     biased;
+                    until=pool.cooldown_after(announced),if cooldown=>{
+                        self.out.cooldown(&mut announced,until).await?;
+                    }
                     Some((id,result))=running.next(),if !running.is_empty()=>{
                         activity.active.remove(&id);
+                        // Polling the operation may itself have closed the gate.
+                        if cooldown && matches!(result,Err("flood_wait" | "transport_flood")) {
+                            self.out.cooldown(&mut announced,pool.cooldown_until()).await?;
+                        }
                         self.out.finish(id,result).await?;
                     }
                     incoming=input.recv(),if closing.is_none()=>{
@@ -301,7 +313,9 @@ pub(super) async fn serve(
         peer_cache_error: std::cell::Cell::new(false),
         cache,
     };
-    let outcome = service.dispatch(&setup.epoch, &setup.binding).await;
+    let outcome = service
+        .dispatch(&setup.epoch, &setup.binding, setup.cooldown)
+        .await;
     drop(service);
     tokio::time::timeout(Duration::from_secs(5), done)
         .await
@@ -313,6 +327,50 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn saved_wait_is_returned_before_the_login_timeout_or_any_network_request() {
+        use crate::{Client, FilePool, MemorySession, SenderPool, SessionData};
+        use std::{fs, sync::Arc};
+        let dir = std::env::temp_dir().join(format!("tmd-start-wait-{}", std::process::id()));
+        let profile = dir.join("profile");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&profile).unwrap();
+        for seconds in [15, 600] {
+            let session = Arc::new(MemorySession::from(SessionData::default()));
+            let mut senders = SenderPool::new(session.clone(), 1);
+            let mut files =
+                FilePool::new(Client::new(senders.handle), session, 1, None, 1).unwrap();
+            files
+                .protect_session(&profile, &mut senders.runner)
+                .unwrap();
+            files.pause(seconds);
+            drop(files);
+
+            let setup = Setup {
+                epoch: "a".repeat(32),
+                binding: "b".repeat(64),
+                cooldown: true,
+                root: paths::Root::open(&dir.join("files"), &profile).unwrap(),
+            };
+            let (mut req, _) = crate::cli::request(&["--user".into()], profile.clone()).unwrap();
+            req.proxy_url = Some("socks5://127.0.0.1:1".to_owned());
+            let mut dc = SessionData::default().dc_options.remove(&3).unwrap();
+            dc.auth_key = Some([7; 256]);
+            let account = crate::Account {
+                api_id: 1,
+                user_id: 2,
+                dc,
+            };
+            let mut failure = crate::Failure::default();
+            let result = crate::serve_account(req, account, Some(setup), &mut failure).await;
+            assert_eq!(result, Err("flood_wait"));
+            assert!(failure.stage.is_none());
+            let left = failure.cooldown.unwrap() - tokio::time::Instant::now();
+            assert!(left.as_secs().abs_diff(u64::from(seconds)) <= 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn desktop_admission_is_bounded_and_status_tracks_cancelled_until_terminal() {
         let mut a = Activity {

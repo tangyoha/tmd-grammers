@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import ipaddress
+import math
 import os
 import re
 import time
@@ -13,6 +14,7 @@ from pathlib import Path
 from .client import DownloadCancelled, DownloadResult, _EXECUTABLE
 from .protocol import Connection, PipeLost, SendUnknown, UserError, decimal
 
+_FLOODS = ("flood_wait", "transport_flood")
 _FATAL = frozenset(
     (
         "unauthorized",
@@ -30,7 +32,6 @@ _FATAL = frozenset(
         "unexpected_response",
         "protocol_version",
         "missing_capability",
-        "transport_flood",
         "worker_not_reaped",
         "missing_profile",
         "missing_session",
@@ -227,8 +228,11 @@ class UserClient:
         self._closed = asyncio.Event()
         self._connection = None
         self._starting = None
-        self._attempted = False
+        self._needs_backoff = False
         self._fatal = None
+        self._cooldown_until = 0.0
+        self._wait_time = 0.0
+        self._resume = None
         self._recoveries = deque()
         self.identity = None
 
@@ -240,6 +244,29 @@ class UserClient:
     def pid(self):
         c = self._connection
         return c.proc.pid if c and c.alive else None
+
+    @property
+    def cooldown_seconds(self):
+        """Remaining account wait, including time between worker generations."""
+        return max(0, math.ceil(self._cooldown_until - time.monotonic()))
+
+    def _defer(self, ms, *, exiting=False):
+        if exiting:
+            # A scheduled wake-up is independent of the crash restart budget.
+            self._needs_backoff = False
+        now = time.monotonic()
+        until = now + ms / 1000
+        if until <= self._cooldown_until or self._closed.is_set():
+            return
+        self._wait_time += until - max(now, self._cooldown_until)
+        self._cooldown_until = until
+        if self._resume:
+            self._resume.cancel()
+        self._resume = asyncio.create_task(asyncio.sleep(ms / 1000))
+
+    def _active_time(self, now):
+        # Only the union of account waits is excluded from an RPC's timeout.
+        return max(now, self._cooldown_until) - self._wait_time
 
     async def __aenter__(self):
         await self.start()
@@ -265,10 +292,34 @@ class UserClient:
             await self._get()
         return dict(self.identity)
 
-    async def _get(self):
+    async def _get(self, cancelled=None, paused=None):
+        # Share one timer. Never hold the lifecycle lock over a Telegram wait.
+        while True:
+            if self._closed.is_set():
+                raise UserError("closed")
+            if cancelled and cancelled():
+                raise DownloadCancelled("cancelled")
+            if paused and paused():
+                raise UserError("cancelled")
+            if self._fatal:
+                raise UserError(self._fatal)
+            if self.cooldown_seconds:
+                await asyncio.wait((self._resume,), timeout=0.2 if cancelled or paused else None)
+                continue
+            previous = self._cooldown_until
+            try:
+                return await self._connect()
+            except UserError as exc:
+                # A very short saved wait may expire during process cleanup.
+                if str(exc) not in _FLOODS or self._cooldown_until <= previous:
+                    raise
+
+    async def _connect(self):
         async with self._life:
             if self._closed.is_set():
                 raise UserError("closed")
+            if self.cooldown_seconds:
+                raise UserError("flood_wait")
             old = self._connection
             if old and old.alive and not self._fatal:
                 return old
@@ -276,12 +327,12 @@ class UserClient:
                 had_error = old.broken
                 await old.close()
                 self._connection = None
-                if had_error and not isinstance(had_error, PipeLost):
+                if had_error and not isinstance(had_error, PipeLost) and str(had_error) not in _FLOODS:
                     self._fatal = str(had_error)
                     raise UserError(self._fatal)
             if self._fatal:
                 raise UserError(self._fatal)
-            if self._attempted:
+            if self._needs_backoff:
                 now = time.monotonic()
                 while self._recoveries and self._recoveries[0] < now - 60:
                     self._recoveries.popleft()
@@ -296,8 +347,8 @@ class UserClient:
                     pass
             if self._closed.is_set():
                 raise UserError("closed")
-            self._attempted = True
-            c = Connection()
+            self._needs_backoff = True
+            c = Connection(self._defer)
             self._starting = asyncio.create_task(c.open(self._command, self._hello))
             try:
                 identity = await asyncio.wait_for(self._starting, self._start_timeout)
@@ -320,6 +371,8 @@ class UserClient:
 
     async def close(self):
         self._closed.set()
+        if self._resume:
+            self._resume.cancel()
         self._wake_transfers()
         if self._starting and not self._starting.done():
             self._starting.cancel()
@@ -339,12 +392,9 @@ class UserClient:
         write=False,
         before_write=None,
     ):
-        for attempt in range(2):
-            if cancelled and cancelled():
-                raise DownloadCancelled("cancelled")
-            if paused and paused():
-                raise UserError("cancelled")
-            c = await self._get()
+        lost_pipe = False
+        while True:
+            c = await self._get(cancelled, paused)
             if cancelled and cancelled():
                 raise DownloadCancelled("cancelled")
             if paused and paused():
@@ -359,11 +409,13 @@ class UserClient:
                     before_write()
                 dispatched = True
 
+            previous = self._cooldown_until
             try:
                 number, future, interrupted = await c.submit(
                     request, progress, mark_dispatch if write else before_write
                 )
-                started = heartbeat = time.monotonic()
+                heartbeat = time.monotonic()
+                started = self._active_time(heartbeat)
                 health = None
                 try:
                     if interrupted:
@@ -376,7 +428,7 @@ class UserClient:
                             or (paused and paused())
                         ):
                             return await c.cancel(number, future, propagate=not write)
-                        if timeout and now - started >= timeout:
+                        if timeout and self._active_time(now) - started >= timeout:
                             try:
                                 return await c.cancel(number, future)
                             except UserError as exc:
@@ -427,11 +479,23 @@ class UserClient:
                     raise SendUnknown("send_unknown") from None
                 if self._closed.is_set() or (cancelled and cancelled()):
                     raise DownloadCancelled("cancelled") from None
-                if attempt:
+                if lost_pipe:
                     raise exc
+                lost_pipe = True
             except UserError as exc:
+                if str(exc) in _FLOODS:
+                    if write and dispatched and c.broken:
+                        raise SendUnknown("send_unknown") from None
+                    if (
+                        not write
+                        and request["op"] in ("read", "download")
+                        and self._cooldown_until > previous
+                    ):
+                        continue
                 if str(exc) in _FATAL:
                     self._fatal = str(exc)
+                    if self._resume:
+                        self._resume.cancel()
                     c._fail(exc)
                 if (
                     write
@@ -739,7 +803,7 @@ class UserClient:
             reply=reply,
         )
         async with self._writes:
-            await self._get()
+            await self._get(cancelled)
             if journal.account != int(self.identity["id"]) or journal.binding not in (
                 None,
                 self.binding,

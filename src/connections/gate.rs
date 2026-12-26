@@ -62,11 +62,16 @@ impl RequestGate for Gate {
 
 impl Shared {
     pub(super) fn authorization_lost(&self) {
-        self.state
-            .lock()
-            .unwrap()
-            .fatal
-            .get_or_insert("unauthorized");
+        self.stop("unauthorized");
+    }
+
+    // A wait may now be retried. Never let it mask a permanent session error.
+    fn stop(&self, reason: &'static str) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.fatal, None | Some("flood_wait" | "transport_flood")) {
+            state.fatal = Some(reason);
+        }
+        drop(state);
         self.available.notify_waiters();
         self.stopped.notify_waiters();
     }
@@ -104,9 +109,7 @@ impl Shared {
                 } else {
                     "unauthorized"
                 };
-                self.state.lock().unwrap().fatal.get_or_insert(reason);
-                self.available.notify_waiters();
-                self.stopped.notify_waiters();
+                self.stop(reason);
             }
             _ => (),
         }
@@ -144,9 +147,7 @@ impl Shared {
             && let Some(file) = cooldown
             && let Err(error) = file.extend(until)
         {
-            self.state.lock().unwrap().fatal.get_or_insert(error);
-            self.available.notify_waiters();
-            self.stopped.notify_waiters();
+            self.stop(error);
         }
     }
 }

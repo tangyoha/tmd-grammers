@@ -103,6 +103,10 @@ impl Cooldown {
         ))
     }
 
+    pub(crate) fn saved_until(&self) -> Instant {
+        *self.1.lock().unwrap()
+    }
+
     pub(crate) fn extend(&self, until: Instant) -> Result<()> {
         // Do not let a burst of replies trigger one disk barrier per part.
         // The live monotonic gate still uses exactly the longest actual wait.
