@@ -6,13 +6,14 @@ use tokio::time::Instant;
 const CONTROL_GAP: Duration = Duration::from_millis(500);
 const AFTER_WAIT: Duration = Duration::from_secs(300);
 /// Opening one link takes a few queries. This many may leave together, then
-/// they are spaced like every other control RPC. The average rate is the same.
-pub(crate) const QUERY_BURST: u32 = 8;
+/// they are spaced like every other control RPC.
+const QUERY_BURST: u32 = 8;
 
 #[derive(Default)]
 pub(crate) struct Pacer {
     rate: Option<u32>,
     next_control: Option<Instant>,
+    next_query: Option<Instant>,
     resume: Option<Instant>,
     penalty: u32,
     next_frame: Option<Instant>,
@@ -88,22 +89,32 @@ impl Pacer {
         None
     }
 
-    /// `burst` calls may leave without a gap. Telegram asking for a wait
-    /// takes that allowance away for a while.
-    pub(crate) fn control_deadline(&mut self, now: Instant, burst: u32) -> Option<Instant> {
-        let spare = if self.waited_recently(now) {
-            Duration::ZERO
-        } else {
-            CONTROL_GAP * burst.saturating_sub(1)
-        };
+    pub(crate) fn control_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if let Some(t) = self.next_control.filter(|&t| t > now) {
+            return Some(t);
+        }
+        if self.rate_at(now).is_some() {
+            self.next_control = Some(now + CONTROL_GAP);
+        }
+        None
+    }
+
+    /// Reads without side effects keep their own clock, so a long scan never
+    /// holds back a send. After Telegram asked for a wait, both share the
+    /// stricter clock again.
+    pub(crate) fn query_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.waited_recently(now) {
+            return self.control_deadline(now);
+        }
+        let spare = CONTROL_GAP * (QUERY_BURST - 1);
         let booked = self
-            .next_control
+            .next_query
             .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
         if booked > spare {
             return Some(now + (booked - spare));
         }
         if self.rate_at(now).is_some() {
-            self.next_control = Some(now + booked + CONTROL_GAP);
+            self.next_query = Some(now + booked + CONTROL_GAP);
         }
         None
     }
@@ -130,34 +141,23 @@ mod tests {
             p.reserve_frame(now, true),
             Some(now + Duration::from_millis(250))
         );
+        assert_eq!(p.control_deadline(now), None);
+        assert_eq!(p.control_deadline(now), Some(now + CONTROL_GAP));
         // Not even a query may skip the gap right after a wait.
-        assert_eq!(p.control_deadline(now, QUERY_BURST), None);
-        assert_eq!(
-            p.control_deadline(now, QUERY_BURST),
-            Some(now + CONTROL_GAP)
-        );
+        assert_eq!(p.query_deadline(now), Some(now + CONTROL_GAP));
     }
 
     #[test]
-    fn a_few_queries_leave_together_but_the_average_rate_stays() {
+    fn a_few_queries_leave_together_and_never_hold_back_a_send() {
         let now = Instant::now();
         let mut p = Pacer::default();
         p.set_rate(64).unwrap();
         for _ in 0..QUERY_BURST {
-            assert_eq!(p.control_deadline(now, QUERY_BURST), None);
+            assert_eq!(p.query_deadline(now), None);
         }
-        assert_eq!(
-            p.control_deadline(now, QUERY_BURST),
-            Some(now + CONTROL_GAP)
-        );
-        // A send never uses the allowance. It waits until every query is paid.
-        assert_eq!(
-            p.control_deadline(now, 1),
-            Some(now + CONTROL_GAP * QUERY_BURST)
-        );
-        let later = now + CONTROL_GAP * QUERY_BURST;
-        assert_eq!(p.control_deadline(later, 1), None);
-        assert_eq!(p.control_deadline(later, 1), Some(later + CONTROL_GAP));
+        assert_eq!(p.query_deadline(now), Some(now + CONTROL_GAP));
+        assert_eq!(p.control_deadline(now), None);
+        assert_eq!(p.control_deadline(now), Some(now + CONTROL_GAP));
     }
 
     #[test]

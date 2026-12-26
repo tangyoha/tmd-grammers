@@ -2,11 +2,7 @@
 //! desktop-download owns every data socket, byte window and download queue.
 mod desktop;
 mod gate;
-use crate::{
-    Result, classify,
-    cooldown::Cooldown,
-    pacing::{Pacer, QUERY_BURST},
-};
+use crate::{Result, classify, cooldown::Cooldown, pacing::Pacer};
 use grammers_client::{
     Client, InvocationError,
     sender::{RequestGate, SenderPoolRunner},
@@ -368,7 +364,7 @@ impl FilePool {
     where
         F: Future<Output = std::result::Result<T, InvocationError>>,
     {
-        self.paced_rpc(None, QUERY_BURST, call).await
+        self.paced_rpc(None, Pacer::query_deadline, call).await
     }
 
     /// A control call targets the primary login unless the caller explicitly
@@ -381,13 +377,13 @@ impl FilePool {
     where
         F: Future<Output = std::result::Result<T, InvocationError>>,
     {
-        self.paced_rpc(target, 1, call).await
+        self.paced_rpc(target, Pacer::control_deadline, call).await
     }
 
     async fn paced_rpc<T, F>(
         &self,
         target: Option<i32>,
-        burst: u32,
+        deadline: fn(&mut Pacer, Instant) -> Option<Instant>,
         call: impl FnOnce() -> F,
     ) -> std::result::Result<T, ControlError>
     where
@@ -395,13 +391,7 @@ impl FilePool {
     {
         loop {
             self.wait_ready().await.map_err(ControlError::Stopped)?;
-            let at = self
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .pacer
-                .control_deadline(Instant::now(), burst);
+            let at = deadline(&mut self.shared.state.lock().unwrap().pacer, Instant::now());
             let Some(at) = at else { break };
             tokio::time::sleep_until(at).await;
         }
