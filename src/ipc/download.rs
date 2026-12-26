@@ -348,6 +348,52 @@ mod restart;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_only_matches_the_topic_path_that_created_it() {
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!("tmd-topics-{}", getrandom::u64().unwrap()));
+        let profile = tmp.join("profile");
+        let media = tmp.join("media");
+        fs::create_dir_all(&profile).unwrap();
+        let mut item = Item {
+            peer: "-1001234567890".into(),
+            message_id: 12,
+            media_id: "document:42".into(),
+            size: 4,
+            path: "chat/Topic_41/file.mp4".into(),
+        };
+        let hash = Sha256::digest(b"data");
+        {
+            let root = paths::Root::open(&media, &profile).unwrap();
+            let first = root.output(&item.path, true).unwrap();
+            let key = item.key(55, first.stable()).unwrap();
+            fs::write(&first.path, b"data").unwrap();
+            verifier(&root, &first.path, &key).unwrap()(hash.into()).unwrap();
+            assert!(!receipt(&first.path, &key).exists());
+        }
+        {
+            let root = paths::Root::open(&media, &profile).unwrap();
+            let receipts = root.receipts(false).unwrap();
+            let check = |item: &Item| {
+                let out = root.output(&item.path, false)?;
+                let key = item.key(55, out.stable())?;
+                let expected = expected_digest(&receipts, &out.path, &key)?;
+                complete(&out.path, expected, item.size, watch::channel(false).1)
+            };
+            assert_eq!(check(&item).unwrap().unwrap()["skipped"], true);
+            // A layout change may put the same message under a different folder.
+            item.path = "chat/Topic_42/file.mp4".into();
+            let other = root.output(&item.path, true).unwrap();
+            fs::write(&other.path, b"data").unwrap();
+            assert_eq!(check(&item), Err("output_exists"));
+            let key = item.key(55, other.stable()).unwrap();
+            fs::write(receipt(&other.path, &key), format!("{hash:x}")).unwrap();
+            assert_eq!(check(&item).unwrap().unwrap()["skipped"], true);
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[test]
     fn legacy_skip_is_read_only_and_bad_central_receipts_are_not_bypassed() {
         use std::fs;
