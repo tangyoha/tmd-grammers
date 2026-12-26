@@ -178,6 +178,10 @@ impl Engine {
             });
         Ok(Self { hub })
     }
+    /// The host already connected to this DC. Start from what that needed.
+    pub fn seed_dial(&self, dc: i32, took: std::time::Duration) {
+        self.hub.net.dialed(dc, took);
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.hub.net.stats.snapshot()
     }

@@ -17,6 +17,15 @@ fn engine() -> Engine {
 }
 
 #[tokio::test]
+async fn the_hosts_own_connection_seeds_the_first_download_dial() {
+    let e = engine();
+    e.seed_dial(4, Duration::from_millis(1500));
+    // Both the same DC and one the host has not met start with two seconds.
+    assert_eq!(e.hub.net.dial_hint(4), Duration::from_secs(2));
+    assert_eq!(e.hub.net.dial_hint(2), Duration::from_secs(2));
+}
+
+#[tokio::test]
 async fn two_jobs_share_one_link_cancelling_one_does_not_kill_the_other() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let plan = plan(listener.local_addr().unwrap());

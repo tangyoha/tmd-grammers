@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tdl_rust::{Result, classify, connections::FilePool, transfer};
+use tokio::{sync::watch, time::Instant};
 
 struct Request {
     workdir: PathBuf,
@@ -50,6 +51,14 @@ async fn run(mut req: Request, startup_stage: &mut Option<&'static str>) -> Resu
     }
     let setup = ipc::handshake(&account, &req.workdir, &mut req.proxy_url).await?;
     serve_account(req, account, Some(setup), startup_stage).await
+}
+
+/// How long the main connection took to open and receive its first answer.
+async fn setup_time(mut stage: watch::Receiver<&'static str>) -> Option<Duration> {
+    stage.changed().await.ok()?;
+    let started = Instant::now();
+    stage.wait_for(|s| *s == "connected").await.ok()?;
+    Some(started.elapsed())
 }
 
 async fn serve_account(
@@ -97,6 +106,7 @@ async fn serve_account(
     }
     files.wait_ready().await?;
     let initial = pool.runner.watch_first_setup();
+    let first_dial = tokio::spawn(setup_time(initial.clone()));
     let _runner = tokio::spawn(pool.runner.run());
     let identity = tokio::time::timeout(Duration::from_secs(60), client.get_me()).await;
     *startup_stage = Some(match *initial.borrow() {
@@ -122,6 +132,10 @@ async fn serve_account(
     // startup. A missing snapshot leaves normal route discovery in place.
     if let Some(options) = home_options.and_then(|mut rx| rx.try_recv().ok()) {
         files.seed_routes(&options);
+    }
+    // The identity reply came over that connection, so its time is known.
+    if let Ok(Some(took)) = first_dial.await {
+        files.seed_dial(took);
     }
 
     let user = tdl_rust::user::Account::new(&client, &files, &session, me).await?;
@@ -213,6 +227,24 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn setup_time_covers_only_a_successful_first_connection() {
+        for (last, expected) in [
+            ("connected", Some(Duration::from_millis(1500))),
+            ("proxy_denied", None),
+        ] {
+            let (tx, rx) = watch::channel("pending");
+            let timer = tokio::spawn(setup_time(rx));
+            tokio::time::advance(Duration::from_secs(3)).await;
+            tx.send_replace("tcp_connect");
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(1500)).await;
+            tx.send_replace(last);
+            drop(tx);
+            assert_eq!(timer.await.unwrap(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn initial_failures_distinguish_socks_replies_from_the_encrypted_handshake() {

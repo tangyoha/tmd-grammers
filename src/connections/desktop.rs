@@ -7,6 +7,7 @@ use desktop_download as desktop;
 #[derive(Default)]
 pub(super) struct AccessState {
     options: OnceCell<Vec<tl::enums::DcOption>>,
+    pub(super) dial: OnceCell<Duration>,
     epochs: Mutex<HashMap<i32, u64>>,
     unconfirmed: Mutex<std::collections::HashSet<i32>>,
 }
@@ -83,6 +84,9 @@ impl FilePool {
         config.rate = rate;
         let guard = Arc::new(AccountGuard(self.shared.clone()));
         let engine = desktop::Engine::new(config, guard).map_err(|e| e.stage())?;
+        if let (Some(took), Ok(home)) = (self.desktop.dial.get(), self.session.home_dc_id()) {
+            engine.seed_dial(home, *took);
+        }
         let mut state = self.shared.state.lock().unwrap();
         let total = state.pause_total;
         state.wait_streak.get_or_insert(total);

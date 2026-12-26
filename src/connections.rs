@@ -427,6 +427,11 @@ impl FilePool {
         self.desktop.seed(options);
     }
 
+    /// Download connections start with the wait the main one needed.
+    pub fn seed_dial(&self, took: Duration) {
+        let _ = self.desktop.dial.set(took);
+    }
+
     async fn import_into(&self, dc: i32) -> Result<()> {
         // desktop_access already holds the DC lock and retired the old marker.
         // Never observe one here and try to lock the same DC on import failure.
