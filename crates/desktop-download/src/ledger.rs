@@ -2,6 +2,7 @@
 use crate::{
     Error, Result,
     authorization::Temp,
+    balance::Flight,
     packet::{self, Answer, Event, Outbound, ReadPart},
     policy::Net,
     tl,
@@ -9,20 +10,32 @@ use crate::{
 use grammers_mtproto::envelope::{Session, Stamp};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::atomic::Ordering::Relaxed,
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
 use tl::Serializable;
 use tokio::{sync::oneshot, time::Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
-const MAX_REPLAYS: u8 = 8;
+pub(crate) const MAX_REPLAYS: u8 = 8;
 const MAX_CORRECTIONS: u8 = 3;
 const HISTORY: usize = 4096;
 
 pub(crate) struct Call {
     pub query: ReadPart,
     pub reply: oneshot::Sender<Result<Answer>>,
+    pub flight: Option<Arc<Flight>>,
+}
+impl Call {
+    fn complete(self, answer: Result<Answer>) {
+        if let Some(flight) = self.flight {
+            flight.answered(
+                Instant::now(),
+                matches!(&answer, Ok(Answer::Bytes(v)) if !v.is_empty()),
+            );
+        }
+        let _ = self.reply.send(answer);
+    }
 }
 struct Pending {
     call: Call,
@@ -32,6 +45,7 @@ struct Pending {
     ack: bool,
     refresh: bool,
     attempts: u8,
+    prior_writes: u8,
     fixes: u8,
     state_at: Option<Instant>,
     checks: u8,
@@ -41,6 +55,9 @@ impl Pending {
         self.stamp.is_some_and(|s| s.id == id)
     }
     fn replay(&mut self) {
+        if let Some(flight) = &self.call.flight {
+            flight.queued(self.fixes);
+        }
         self.due = true;
         self.ack = false;
         self.state_at = None;
@@ -146,6 +163,7 @@ pub(crate) struct Send {
     pub bytes: Vec<u8>,
     pub expect: bool,
     pub size: usize,
+    indices: Vec<usize>,
 }
 pub(crate) struct Ledger {
     pub session: Session,
@@ -174,6 +192,7 @@ impl Ledger {
         if call.reply.is_closed() {
             return;
         }
+        let spent = call.flight.as_ref().map(|f| f.spent()).unwrap_or_default();
         self.work.push_back(Pending {
             call,
             stamp: None,
@@ -182,14 +201,15 @@ impl Ledger {
             ack: false,
             refresh: false,
             attempts: 0,
-            fixes: 0,
+            prior_writes: spent.writes,
+            fixes: spent.fixes,
             state_at: None,
-            checks: 0,
+            checks: spent.checks,
         });
     }
     pub fn drain(&mut self, err: Error) {
         for p in self.work.drain(..) {
-            let _ = p.call.reply.send(Err(err));
+            p.call.complete(Err(err));
         }
     }
     pub fn prune(&mut self) {
@@ -272,7 +292,7 @@ impl Ledger {
         let mut indices = Vec::new();
         let mut size = 0;
         for (i, p) in self.work.iter_mut().enumerate().filter(|(_, p)| p.due) {
-            if p.attempts > MAX_REPLAYS {
+            if p.prior_writes + p.attempts > MAX_REPLAYS {
                 return Err(Error::RetryBudget);
             }
             if p.encoded.is_empty() || p.refresh || p.stamp.is_none() {
@@ -364,6 +384,9 @@ impl Ledger {
             for p in &mut self.work {
                 if p.stamp.is_some_and(|s| checks.contains(&s.id)) {
                     p.checks += 1;
+                    if let Some(flight) = &p.call.flight {
+                        flight.checked(p.checks);
+                    }
                     if p.checks > MAX_REPLAYS {
                         return Err(Error::RetryBudget);
                     }
@@ -386,7 +409,7 @@ impl Ledger {
             });
         }
         let mut force = false;
-        for i in indices {
+        for &i in &indices {
             let p = &mut self.work[i];
             if p.attempts > 0 {
                 force = true;
@@ -452,7 +475,18 @@ impl Ledger {
             bytes,
             expect: need,
             size,
+            indices,
         }))
+    }
+
+    /// The worker owns the ledger exclusively through send/write. Only actual
+    /// part writes (including replays) start a timer, never ACKs or pings.
+    pub fn written(&self, frame: &Send, sent: Instant, stream: &Arc<()>) {
+        for &i in &frame.indices {
+            if let Some(flight) = &self.work[i].call.flight {
+                flight.sent(sent, stream);
+            }
+        }
     }
 }
 

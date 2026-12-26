@@ -88,17 +88,18 @@ async fn occupy(
     (plan, peers, requests)
 }
 
-fn assert_accounting(e: &Engine, sessions: usize, expected: usize) {
+fn assert_accounting(e: &Engine, expected: usize) {
     let s = e.hub.state.lock().unwrap();
     let r = &s.regions[&Zone::Media(4)];
-    assert_eq!(r.balance.count(), sessions);
-    assert_eq!(r.balance.in_flight(), expected);
-    assert_eq!(r.admitted.len(), expected);
-    assert!(r.admitted.values().all(|t| r.balance.owns(t.slot)));
+    let counts = (r.balance.count(), r.balance.in_flight(), r.admitted.len());
+    let owned = r.admitted.values().all(|t| r.balance.owns(t.slot));
+    drop(s);
+    assert_eq!(counts, (8, expected, expected));
+    assert!(owned);
 }
 
 #[tokio::test]
-async fn four_real_timeouts_shrink_eight_live_links_without_losing_the_acknowledged_tail() {
+async fn four_real_timeouts_replay_only_the_affected_links_and_leave_the_tail_alive() {
     timeout(Duration::from_secs(16), async {
         let e = engine();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -106,15 +107,14 @@ async fn four_real_timeouts_shrink_eight_live_links_without_losing_the_acknowled
         let (_, mut peers, reads) = occupy(&e, &listener, &mut tasks).await;
         // 0..4 are silent, 4..7 finish. An ACK on the last link leaves
         // its RPC unfinished while the first four receive deadlines fire.
+        peers[7].ack(reads[7].id).await;
         for i in 4..7 {
             peers[i].respond(reads[i].id, vec![i as u8; PART]).await;
         }
         for _ in 4..7 {
             tasks.join_next().await.unwrap().unwrap();
         }
-        assert_accounting(&e, 8, 5);
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        peers[7].ack(reads[7].id).await;
+        assert_accounting(&e, 5);
         let mut seen = HashSet::new();
         let mut restored = Vec::new();
         for _ in 0..4 {
@@ -127,14 +127,8 @@ async fn four_real_timeouts_shrink_eight_live_links_without_losing_the_acknowled
             assert!(seen.insert(r.offset));
             restored.push((peer, r));
         }
-        // Slot 4 is the lowest-index free session. Only the retired slot's
-        // request gets a new session. The other four keep their message ids.
-        let migrated = single(&mut peers[4]).await;
-        assert_eq!(migrated.session, reads[4].session);
-        assert_ne!(migrated.session, reads[7].session);
-        assert_eq!(migrated.offset, reads[7].offset);
-        assert_accounting(&e, 7, 5);
-        peers[4].respond(migrated.id, vec![7; PART]).await;
+        assert_accounting(&e, 5);
+        peers[7].respond(reads[7].id, vec![7; PART]).await;
         for (peer, r) in &mut restored {
             peer.respond(r.id, vec![(r.offset / PART as u64) as u8; PART])
                 .await;
@@ -142,7 +136,7 @@ async fn four_real_timeouts_shrink_eight_live_links_without_losing_the_acknowled
         while let Some(task) = tasks.join_next().await {
             task.unwrap();
         }
-        assert_accounting(&e, 7, 0);
+        assert_accounting(&e, 0);
         let s = e.snapshot();
         assert_eq!(
             (
@@ -151,8 +145,9 @@ async fn four_real_timeouts_shrink_eight_live_links_without_losing_the_acknowled
                 s.session_replays,
                 s.session_rehomes
             ),
-            (4, 4, 4, 1)
+            (4, 4, 4, 0)
         );
+        assert_eq!(s.slow_rotations, 0);
         assert_eq!(
             (s.part_retries, s.unhandled_disconnects, s.data_errors),
             (0, 0, 0)
@@ -160,6 +155,85 @@ async fn four_real_timeouts_shrink_eight_live_links_without_losing_the_acknowled
     })
     .await
     .expect("recovery stalled");
+}
+
+#[tokio::test]
+async fn a_fast_direct_reply_replaces_only_the_stalled_stream_and_reuses_its_permits() {
+    timeout(Duration::from_secs(24), async {
+        let e = engine();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut tasks = JoinSet::new();
+        let (plan, mut peers, mut reads) = occupy(&e, &listener, &mut tasks).await;
+        for i in 8..=32 {
+            send(&e, &plan, &mut tasks, i).await;
+            let r = single(&mut peers[i % 8]).await;
+            assert_eq!(r.offset, (i * PART) as u64);
+            reads.push(r);
+        }
+        let generations = || {
+            let state = e.hub.state.lock().unwrap();
+            let mut workers = [0; 8];
+            for (id, socket) in &state.sockets {
+                workers[id.index] = socket.generation;
+            }
+            workers
+        };
+        let before = generations();
+        // Reply to slot zero's fifth request to disarm its receive timeout.
+        // The four earlier writes are still waiting on the same live stream.
+        peers[0].respond(reads[32].id, vec![32; PART]).await;
+        for (i, r) in reads.iter().enumerate().filter(|(i, _)| i % 8 != 0) {
+            peers[i % 8].respond(r.id, vec![i as u8; PART]).await;
+        }
+        for _ in 0..reads.len() - 4 {
+            tasks.join_next().await.unwrap().unwrap();
+        }
+        assert_accounting(&e, 4);
+        let capacity = e.window_bytes();
+
+        // Advance only between completed TCP operations. The passage of time
+        // alone must not rotate a worker until a healthy peer returns data.
+        tokio::time::pause();
+        advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
+        assert_eq!(generations(), before);
+        assert_eq!(e.snapshot().slow_rotations, 0);
+        send(&e, &plan, &mut tasks, 33).await;
+        let fast = single(&mut peers[1]).await;
+        assert_eq!(fast.session, reads[1].session);
+        assert_eq!(fast.offset, (33 * PART) as u64);
+        peers[1].respond(fast.id, vec![33; PART]).await;
+        tasks.join_next().await.unwrap().unwrap();
+
+        let mut new = Peer::accept(&listener, true).await;
+        let reissued = new.batch(4).await;
+        assert_eq!(e.snapshot().slow_rotations, 1);
+        let after = generations();
+        assert_ne!(before[0], after[0]);
+        assert_eq!(&before[1..], &after[1..]);
+        assert_eq!(e.window_bytes(), capacity);
+        assert_accounting(&e, 4);
+        for (i, r) in (0..32).step_by(8).zip(reissued) {
+            assert_ne!(r.session, reads[i].session);
+            assert_eq!(r.offset, reads[i].offset);
+            new.respond(r.id, vec![i as u8; PART]).await;
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+        assert_accounting(&e, 0);
+        let s = e.snapshot();
+        assert_eq!(
+            (s.session_rehomes, s.receive_timeouts, s.file_requests),
+            (4, 0, 38)
+        );
+        assert_eq!(
+            (s.socket_reconnects, s.session_replays, s.part_retries),
+            (0, 0, 0)
+        );
+    })
+    .await
+    .expect("the stalled stream did not rotate");
 }
 
 #[tokio::test]
@@ -189,44 +263,38 @@ async fn retiring_a_full_link_preserves_admission_and_already_delivered_bytes() 
                 peers[7].respond(r.id, vec![15; PART]).await;
             }
         );
-        assert_accounting(&e, 8, 16);
-        let physical = |index| {
-            let s = e.hub.state.lock().unwrap();
-            let (&id, p) = s.sockets.iter().find(|(id, _)| id.index == index).unwrap();
-            (id, p.generation)
-        };
-        let (source, generation) = physical(0);
-        let (stale, old) = physical(7);
+        assert_accounting(&e, 16);
+        let (stale, old, slot) = handed.link.unwrap();
+        assert_eq!(slot.index, 7);
         {
             let waiter = e.hub.grant(2, Zone::Media(4), 0, 1, true);
             tokio::pin!(waiter);
             assert!(futures_util::poll!(&mut waiter).is_pending());
-            for _ in 0..4 {
-                e.hub.timeout(source, generation);
-            }
-            // No yield here. There is no admission gap while the displaced
-            // read hasn't yet been polled on the surviving worker.
-            assert_accounting(&e, 7, 16);
+            e.hub.state.lock().unwrap().retire(plan.route.zone, slot);
+            e.hub.retired.notify_waiters();
+            // No yield here. No admission gap precedes polling the new worker.
+            assert_accounting(&e, 16);
             assert!(futures_util::poll!(&mut waiter).is_pending());
-            for _ in 0..4 {
-                e.hub.timeout(stale, old);
-            }
-            assert_accounting(&e, 7, 16);
         }
+        let mut new = Peer::accept(&listener, true).await;
+        let moved = single(&mut new).await;
+        assert_eq!(moved.offset, reads[7].offset);
+        assert_ne!(moved.session, reads[7].session);
+        for _ in 0..4 {
+            e.hub.timeout(stale, old);
+        }
+        assert_accounting(&e, 16);
         assert!(matches!(answer,Ok(Answer::Bytes(v)) if v==vec![15;PART]));
         assert!(handed.finish());
-        assert_accounting(&e, 7, 15);
-        let moved = single(&mut peers[0]).await;
-        assert_eq!(moved.offset, reads[7].offset);
-        assert_eq!(moved.session, reads[0].session);
-        peers[0].respond(moved.id, vec![7; PART]).await;
+        assert_accounting(&e, 15);
+        new.respond(moved.id, vec![7; PART]).await;
         for i in (0..15).rev().filter(|i| *i != 7) {
             peers[i % 8].respond(reads[i].id, vec![i as u8; PART]).await;
         }
         while let Some(task) = tasks.join_next().await {
             task.unwrap();
         }
-        assert_accounting(&e, 7, 0);
+        assert_accounting(&e, 0);
         let stats = e.snapshot();
         assert_eq!(stats.session_rehomes, 1);
         assert_eq!(stats.file_requests, 17);

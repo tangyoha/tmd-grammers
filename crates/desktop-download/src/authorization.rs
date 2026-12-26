@@ -26,7 +26,7 @@ use std::{
 };
 use tl::Serializable;
 use tokio::{
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, MutexGuard, watch},
     time::{Instant, sleep, timeout},
 };
 
@@ -94,16 +94,106 @@ impl Temp {
         }
     }
 }
-pub(crate) struct Start {
-    pub wire: Wire,
-    pub session: Session,
-    pub acks: Vec<i64>,
+pub(crate) enum Start {
+    Bound {
+        wire: Wire,
+        session: Session,
+        acks: Vec<i64>,
+    },
+    Probed {
+        budget: Duration,
+        wire: Result<Wire>,
+    },
 }
 pub(crate) struct Authorized {
     pub temp: Arc<Temp>,
     pub start: Option<Start>,
 }
-type Cell = Arc<AsyncMutex<Option<Arc<Temp>>>>;
+#[derive(Default)]
+struct KeyState {
+    // A newer import retires older credentials even if its first attempt
+    // is cancelled or fails before publishing a temporary key.
+    version: u64,
+    temp: Option<Arc<Temp>>,
+}
+#[derive(Default)]
+struct Entry {
+    current: AsyncMutex<KeyState>,
+    // Set only after a valid resPQ. A failed or cancelled attempt invalidates
+    // every outstanding probe, even if the next attempt has the same tag.
+    progress: watch::Sender<Option<Tag>>,
+}
+struct Opening<'a>(Option<&'a watch::Sender<Option<Tag>>>);
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0 {
+            tx.send_replace(None);
+        }
+    }
+}
+
+enum Admission<'a> {
+    Locked(MutexGuard<'a, KeyState>),
+    Probed(Box<Authorized>),
+}
+impl Entry {
+    async fn wait(&self, plan: &Plan, net: &Net) -> Admission<'_> {
+        let tag = plan.tag();
+        let mut gate = self.progress.subscribe();
+        let lock = self.current.lock();
+        tokio::pin!(lock);
+        // Subscribe before queuing. A worker that wins the lock is the
+        // potential creator and must never start a second dial for itself.
+        tokio::select! {
+            biased;
+            current = &mut lock => return Admission::Locked(current),
+            _ = gate.wait_for(|v| *v == Some(tag)) => (),
+        }
+        let mut published = None;
+        {
+            let budget = net
+                .dial_hint(plan.route.zone.id())
+                .max(Duration::from_secs(2));
+            let probe = plan.route.connect(net, budget);
+            tokio::pin!(probe);
+            let mut done = None;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = gate.changed() => break,
+                    current = &mut lock, if published.is_none() => {
+                        let Some(temp) = current.temp.as_ref().filter(|t| t.live() && t.tag == tag)
+                        else {
+                            return Admission::Locked(current);
+                        };
+                        // Release the lock even if the probe is still silent.
+                        published = Some(temp.clone());
+                    }
+                    wire = &mut probe, if done.is_none() => done = Some(wire),
+                }
+                if let Some(temp) = &published
+                    && let Some(wire) = done.take()
+                {
+                    if !temp.live() || !matches!(gate.has_changed(), Ok(false)) {
+                        break;
+                    }
+                    return Admission::Probed(Box::new(Authorized {
+                        temp: temp.clone(),
+                        start: Some(Start::Probed { budget, wire }),
+                    }));
+                }
+            }
+        }
+        // Drop the stale socket before waiting for the replacement. Keep
+        // our FIFO position unless we already took and released the lock.
+        Admission::Locked(if published.is_some() {
+            self.current.lock().await
+        } else {
+            lock.await
+        })
+    }
+}
+type Cell = Arc<Entry>;
 #[derive(Default)]
 pub(crate) struct Keyring(Mutex<HashMap<Zone, Cell>>);
 
@@ -112,12 +202,18 @@ impl Keyring {
     pub fn seed_local(&self, zone: Zone, tag: Tag) {
         let mut temp = Temp::testing(AuthKey::from_bytes([7; 256]));
         temp.tag = tag;
-        self.0
-            .lock()
-            .unwrap()
-            .insert(zone, Arc::new(AsyncMutex::new(Some(Arc::new(temp)))));
+        self.0.lock().unwrap().insert(
+            zone,
+            Arc::new(Entry {
+                current: AsyncMutex::new(KeyState {
+                    version: tag.version,
+                    temp: Some(Arc::new(temp)),
+                }),
+                ..Entry::default()
+            }),
+        );
     }
-    pub async fn acquire(&self, plan: &Plan, net: &Net) -> Result<Authorized> {
+    pub async fn acquire(&self, plan: &Plan, net: &Net, early: bool) -> Result<Authorized> {
         match (&plan.trust, plan.route.zone) {
             // Both purposes bind directly to the permanent key of this DC.
             // Only a regular fallback needs a regular temporary key.
@@ -132,12 +228,20 @@ impl Keyring {
             .entry(plan.route.zone)
             .or_default()
             .clone();
-        let mut current = cell.lock().await;
-        if let Some(t) = &*current {
-            let tag = plan.tag();
-            if tag.version < t.tag.version {
-                return Err(Error::Unregistered);
+        let media = matches!(plan.route.zone, Zone::Media(_));
+        let mut current = if media && early {
+            match cell.wait(plan, net).await {
+                Admission::Locked(current) => current,
+                Admission::Probed(authorized) => return Ok(*authorized),
             }
+        } else {
+            cell.current.lock().await
+        };
+        let tag = plan.tag();
+        if tag.version < current.version {
+            return Err(Error::Unregistered);
+        }
+        if let Some(t) = &current.temp {
             if t.live() && t.tag == tag {
                 return Ok(Authorized {
                     temp: t.clone(),
@@ -146,15 +250,20 @@ impl Keyring {
             }
             t.revoke();
         }
-        *current = None;
+        current.version = tag.version;
+        current.temp = None;
+        let progress = media.then_some(&cell.progress);
+        if let Some(tx) = progress {
+            tx.send_replace(None);
+        }
         let mut dial = Retry::default();
         let mut failures = 0;
         loop {
-            let result = create(plan, net, &mut dial).await;
+            let result = create(plan, net, &mut dial, progress).await;
             match result {
                 Err(Error::Paused) => continue,
                 Ok(authorized) => {
-                    *current = Some(authorized.temp.clone());
+                    current.temp = Some(authorized.temp.clone());
                     return Ok(authorized);
                 }
                 Err(
@@ -181,8 +290,9 @@ impl Keyring {
         self.0.lock().unwrap().retain(|_, cell| {
             Arc::strong_count(cell) > 1
                 || cell
+                    .current
                     .try_lock()
-                    .map_or(true, |g| g.as_ref().is_some_and(|t| t.live()))
+                    .map_or(true, |g| g.temp.as_ref().is_some_and(|t| t.live()))
         });
     }
 }
@@ -224,10 +334,19 @@ async fn exchange(w: &mut Wire, plan: &Plan, net: &Net) -> Result<auth::Finished
     Err(Error::Auth)
 }
 
-async fn create(plan: &Plan, net: &Net, dial: &mut Retry) -> Result<Authorized> {
+async fn create(
+    plan: &Plan,
+    net: &Net,
+    dial: &mut Retry,
+    progress: Option<&watch::Sender<Option<Tag>>>,
+) -> Result<Authorized> {
     net.wait().await?;
     let budget = dial.connect_timeout(net.dial_hint(plan.route.zone.id()));
     let mut w = plan.route.connect_for_key(net, budget).await?;
+    let mut opening = Opening(progress);
+    if let Some(tx) = progress {
+        tx.send_replace(Some(plan.tag()));
+    }
     dial.connected();
     let when = Instant::now();
     let done = timeout(Duration::from_secs(12), exchange(&mut w, plan, net))
@@ -254,9 +373,11 @@ async fn create(plan: &Plan, net: &Net, dial: &mut Retry) -> Result<Authorized> 
         deadline: when + Duration::from_secs((LIFE - 90) as u64),
         valid: AtomicBool::new(true),
     });
+    // Publication leaves this hint valid until another exchange begins.
+    opening.0 = None;
     Ok(Authorized {
         temp,
-        start: Some(Start {
+        start: Some(Start::Bound {
             wire: w,
             session,
             acks,
@@ -384,8 +505,11 @@ async fn bind(
 mod tests {
     use super::*;
     use crate::{
-        loopback::{Peer, plan},
+        PART,
+        loopback::{Peer, location, plan},
+        packet::{Answer, ReadPart},
         policy::tests::test_net,
+        worker::{Link, Reply},
     };
     use tokio::net::TcpListener;
 
@@ -484,6 +608,316 @@ mod tests {
         }
     }
 
+    struct MediaSlot {
+        listener: TcpListener,
+        plan: Plan,
+        net: Arc<Net>,
+        keys: Arc<Keyring>,
+        cell: Cell,
+    }
+    impl MediaSlot {
+        async fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let plan = plan(listener.local_addr().unwrap());
+            let keys = Arc::new(Keyring::default());
+            let cell = Cell::default();
+            keys.0.lock().unwrap().insert(plan.route.zone, cell.clone());
+            Self {
+                listener,
+                plan,
+                net: test_net(),
+                keys,
+                cell,
+            }
+        }
+        fn request(&self) -> (Link, Reply) {
+            let link = Link::open(
+                self.plan.clone(),
+                self.net.clone(),
+                self.keys.clone(),
+                false,
+                || panic!("a probe must not signal a file timeout"),
+            );
+            let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
+            (link, reply)
+        }
+        fn ready(&self) {
+            self.cell.progress.send_replace(Some(self.plan.tag()));
+        }
+        fn publish(&self, mut owner: MutexGuard<'_, KeyState>) {
+            let mut key = Temp::testing(AuthKey::from_bytes([7; 256]));
+            key.tag = self.plan.tag();
+            owner.version = key.tag.version;
+            owner.temp = Some(Arc::new(key));
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_can_probe_but_cannot_read_until_authorized() {
+        let slot = MediaSlot::new().await;
+        let owner = slot.cell.current.lock().await;
+        let (_link, reply) = slot.request();
+        assert!(
+            timeout(Duration::from_millis(55), slot.listener.accept())
+                .await
+                .is_err(),
+            "a waiter must not race the creator's first probe"
+        );
+        slot.ready();
+        let mut peer = timeout(Duration::from_secs(2), Peer::accept(&slot.listener, true))
+            .await
+            .expect("a waiting media connection should be able to probe");
+        assert!(
+            timeout(Duration::from_millis(50), peer.read())
+                .await
+                .is_err()
+        );
+        assert_eq!(slot.net.stats.snapshot().file_requests, 0);
+        assert_eq!(slot.net.stats.snapshot().probes, 1);
+        slot.publish(owner);
+        let q = timeout(Duration::from_secs(1), peer.batch(1))
+            .await
+            .unwrap();
+        peer.respond(q[0].id, vec![23; PART]).await;
+        let v = timeout(Duration::from_secs(1), reply.get())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(v, Answer::Bytes(bytes) if bytes == vec![23; PART]));
+        assert_eq!(slot.net.stats.snapshot().probes, 1);
+        assert_eq!(slot.net.stats.snapshot().file_requests, 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_drops_probe_on_last_cancellation() {
+        for publish in [false, true] {
+            let slot = MediaSlot::new().await;
+            let owner = slot.cell.current.lock().await;
+            slot.ready();
+            let (_link, reply) = slot.request();
+            let mut peer = timeout(Duration::from_secs(2), Peer::accept(&slot.listener, true))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(1), async {
+                while slot.net.stats.snapshot().probe_successes == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(reply);
+            if publish {
+                slot.publish(owner);
+            }
+            assert!(
+                timeout(Duration::from_secs(1), peer.read())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(slot.net.stats.snapshot().file_requests, 0);
+            assert_eq!(slot.net.stats.snapshot().active_sessions, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_probe_404_cannot_expire_the_bound_key() {
+        // Unlike Peer::accept, reject the plain req_pq before sending resPQ.
+        async fn reject(listener: &TcpListener, status: i32) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut io, _) = listener.accept().await.unwrap();
+            let mut header = [0; 64];
+            io.read_exact(&mut header).await.unwrap();
+            let mut codec = grammers_crypto::ObfuscatedCipher::new(&header);
+            codec.encrypt(&mut header);
+            let mut request = [0; 1 + 20 + 4 + 16];
+            io.read_exact(&mut request).await.unwrap();
+            codec.encrypt(&mut request);
+            let probe = <tl::functions::ReqPq as tl::Identifiable>::CONSTRUCTOR_ID;
+            assert_eq!(&request[21..25], &probe.to_le_bytes());
+            let mut frame = [1, 0, 0, 0, 0];
+            frame[1..].copy_from_slice(&status.to_le_bytes());
+            codec.decrypt(&mut frame);
+            io.write_all(&frame).await.unwrap();
+        }
+        timeout(Duration::from_secs(3), async {
+            let slot = MediaSlot::new().await;
+            let owner = slot.cell.current.lock().await;
+            slot.ready();
+            let (_link, reply) = slot.request();
+            reject(&slot.listener, -404).await;
+            slot.publish(owner);
+            // The normal retry is still a plain probe. Limits stay terminal.
+            reject(&slot.listener, -404).await;
+            reject(&slot.listener, -429).await;
+            assert!(matches!(reply.get().await, Err(Error::Limit(60))));
+            assert!(slot.cell.current.lock().await.temp.as_ref().unwrap().live());
+            let s = slot.net.stats.snapshot();
+            assert_eq!((s.probes, s.media_io, s.flood_waits), (3, 2, 1));
+            assert_eq!((s.expired_keys, s.file_requests, s.part_retries), (0, 0, 0));
+        })
+        .await
+        .expect("plain probe rejection did not use the ordinary retry budget");
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_uses_one_retry_after_a_silent_probe() {
+        timeout(Duration::from_secs(7), async {
+            let slot = MediaSlot::new().await;
+            let owner = slot.cell.current.lock().await;
+            // A fast creator would normally give the next dial one second.
+            slot.net
+                .dialed(slot.plan.route.zone.id(), Duration::from_millis(764));
+            slot.ready();
+            let started = Instant::now();
+            let (_link, reply) = slot.request();
+            let (_silent, _) = slot.listener.accept().await.unwrap();
+            slot.publish(owner);
+            timeout(
+                Duration::from_millis(500),
+                slot.keys.acquire(&slot.plan, &slot.net, false),
+            )
+            .await
+            .expect("a silent probe must not keep the key locked")
+            .unwrap();
+            let mut peer = Peer::accept(&slot.listener, true).await;
+            assert!(started.elapsed() >= Duration::from_millis(1900));
+            let requests = peer.batch(1).await;
+            peer.respond(requests[0].id, vec![7; PART]).await;
+            assert!(matches!(reply.get().await, Ok(Answer::Bytes(_))));
+            let s = slot.net.stats.snapshot();
+            assert_eq!((s.probes, s.connect_timeouts, s.file_requests), (2, 1, 1));
+            assert_eq!((s.receive_timeouts, s.part_retries), (0, 0));
+        })
+        .await
+        .expect("the waiting worker did not recover its silent probe");
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_discards_its_probe_when_the_creator_is_cancelled() {
+        timeout(Duration::from_secs(5), async {
+            let slot = MediaSlot::new().await;
+            let (_first, creator) = slot.request();
+            let mut owner = Peer::accept(&slot.listener, true).await;
+            assert!(owner.read().await.is_some());
+            let (_next, _waiter) = slot.request();
+            let mut early = Peer::accept(&slot.listener, true).await;
+            drop(creator);
+            assert!(early.read().await.is_none());
+            let mut replacement = Peer::accept(&slot.listener, true).await;
+            let request = replacement.read().await.unwrap();
+            let step = <tl::functions::ReqDhParams as tl::Identifiable>::CONSTRUCTOR_ID;
+            assert_eq!(&request[20..24], &step.to_le_bytes());
+            let s = slot.net.stats.snapshot();
+            assert_eq!((s.probes, s.file_requests, s.connect_timeouts), (3, 0, 0));
+        })
+        .await
+        .expect("the next creator did not abandon the old probe");
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_abandons_a_silent_probe_on_reimport() {
+        let slot = MediaSlot::new().await;
+        let owner = slot.cell.current.lock().await;
+        slot.ready();
+        let (_link, reply) = slot.request();
+        let (_silent, _) = timeout(Duration::from_secs(1), slot.listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        slot.publish(owner);
+        // The FIFO mutex hands the bound key to the waiter before this import.
+        let mut next = slot.cell.current.lock().await;
+        next.temp.as_ref().unwrap().revoke();
+        slot.cell.progress.send_replace(None);
+        let mut key = Temp::testing(AuthKey::from_bytes([8; 256]));
+        key.tag = slot.plan.tag();
+        key.tag.version += 1;
+        next.version = key.tag.version;
+        next.temp = Some(Arc::new(key));
+        drop(next);
+        let result = timeout(Duration::from_millis(500), reply.get())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(Error::Unregistered)));
+        let s = slot.net.stats.snapshot();
+        assert_eq!((s.probes, s.connect_timeouts, s.file_requests), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_cannot_recreate_a_retired_key_after_an_interrupted_import() {
+        for cancel in [true, false] {
+            timeout(Duration::from_secs(3), async {
+                let slot = MediaSlot::new().await;
+                let owner = slot.cell.current.lock().await;
+                slot.ready();
+                let (_link, reply) = slot.request();
+                let (_silent, _) = slot.listener.accept().await.unwrap();
+                slot.publish(owner);
+
+                let mut new = slot.plan.clone();
+                let Trust::Account { version, .. } = &mut new.trust else {
+                    unreachable!()
+                };
+                *version += 1;
+                let import = || slot.keys.acquire(&new, &slot.net, true);
+                if cancel {
+                    tokio::select! {
+                        _ = import() => panic!("the new import should still be probing"),
+                        result = slot.listener.accept() => { result.unwrap(); }
+                    }
+                } else {
+                    let (result, _) = tokio::join!(import(), Peer::accept(&slot.listener, false));
+                    assert!(matches!(result, Err(Error::BadFrame)));
+                }
+                tokio::select! {
+                    result = reply.get() => assert!(matches!(result, Err(Error::Unregistered))),
+                    _ = slot.listener.accept() => panic!("the old import took over key creation"),
+                }
+                // The same new version may still try again.
+                let (retry, _) = tokio::join!(import(), Peer::accept(&slot.listener, false));
+                assert!(matches!(retry, Err(Error::BadFrame)));
+                let s = slot.net.stats.snapshot();
+                assert_eq!((s.probes, s.connect_timeouts, s.file_requests), (3, 0, 0));
+            })
+            .await
+            .expect("the retired waiter or its replacement stalled");
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_media_stream_respects_generation_preparation_and_cooldown() {
+        let slot = MediaSlot::new().await;
+        let _owner = slot.cell.current.lock().await;
+        let mut other = slot.plan.tag();
+        other.version += 1;
+        slot.cell.progress.send_replace(Some(other));
+        let waiter = slot.keys.acquire(&slot.plan, &slot.net, true);
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(slot.net.stats.snapshot().probes, 0);
+
+        slot.ready();
+        let mut regular = slot.plan.clone();
+        regular.route.zone = Zone::Regular(4);
+        slot.keys
+            .0
+            .lock()
+            .unwrap()
+            .insert(regular.route.zone, slot.cell.clone());
+        let fallback = slot.keys.acquire(&regular, &slot.net, true);
+        tokio::pin!(fallback);
+        assert!(futures_util::poll!(&mut fallback).is_pending());
+        let preparation = slot.keys.acquire(&slot.plan, &slot.net, false);
+        tokio::pin!(preparation);
+        assert!(futures_util::poll!(&mut preparation).is_pending());
+        assert_eq!(slot.net.stats.snapshot().probes, 0);
+        slot.net.observed(Error::Wait(60));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(slot.net.stats.snapshot().probes, 0);
+    }
+
     #[tokio::test]
     async fn cancelled_waiter_does_not_replace_the_authorization_owner() {
         let net = test_net();
@@ -491,17 +925,21 @@ mod tests {
         let keys = Keyring::default();
         let cell = Cell::default();
         keys.0.lock().unwrap().insert(plan.route.zone, cell.clone());
-        let mut first = cell.lock().await;
+        let mut first = cell.current.lock().await;
         assert!(
-            timeout(Duration::from_millis(5), keys.acquire(&plan, &net))
+            timeout(Duration::from_millis(5), keys.acquire(&plan, &net, false))
                 .await
                 .is_err()
         );
         let mut k = Temp::testing(AuthKey::from_bytes([7; 256]));
         k.tag = plan.tag();
-        *first = Some(Arc::new(k));
+        first.version = k.tag.version;
+        first.temp = Some(Arc::new(k));
         drop(first);
-        let (a, b) = tokio::join!(keys.acquire(&plan, &net), keys.acquire(&plan, &net));
+        let (a, b) = tokio::join!(
+            keys.acquire(&plan, &net, false),
+            keys.acquire(&plan, &net, false)
+        );
         assert!(Arc::ptr_eq(&a.unwrap().temp, &b.unwrap().temp));
         assert_eq!(net.stats.snapshot().probes, 0);
     }
@@ -526,12 +964,12 @@ mod tests {
         *version += 1;
         let keys = Keyring::default();
         keys.seed_local(new.route.zone, new.tag());
-        let first = keys.acquire(&new, &net).await.unwrap();
+        let first = keys.acquire(&new, &net, false).await.unwrap();
         assert!(matches!(
-            keys.acquire(&old, &net).await,
+            keys.acquire(&old, &net, false).await,
             Err(Error::Unregistered)
         ));
-        let last = keys.acquire(&new, &net).await.unwrap();
+        let last = keys.acquire(&new, &net, false).await.unwrap();
         assert!(Arc::ptr_eq(&first.temp, &last.temp));
         assert!(last.temp.live());
         assert_eq!(net.stats.snapshot().probes, 0);
@@ -552,7 +990,7 @@ mod tests {
             },
         };
         assert!(matches!(
-            Keyring::default().acquire(&plan, &net).await,
+            Keyring::default().acquire(&plan, &net, false).await,
             Err(Error::Route)
         ));
         assert_eq!(net.stats.snapshot().probes, 0);

@@ -118,6 +118,8 @@ The default `schedule="priority"` allows up to four active files. Each data cent
 
 The first media connection binds its own temporary key directly to the confirmed permanent authorization for the file DC. A regular fallback still uses a regular temporary key. Concurrent files share the DC's adaptive window and backoff.
 
+After the first probe succeeds, additional connections with queued reads can probe while the key is being bound. File reads wait for the binding. Each connection handles its own receive timeouts. When a peer in the same DC responds quickly, the engine can replace a media connection with at least four unanswered writes aged eight seconds or more and no fast reply in the last two seconds. Each DC allows one replacement every eight seconds. Status reports replaced connections in `slow_rotations` and resubmitted parts in `session_rehomes`.
+
 After a single-message lookup, a producer that has accepted a download can call `await user.prepare_download(chat_id, message_id, media_id, size)` before queuing it. A true result means the SDK submitted a hint. Start the download as soon as it is ready. The worker can prepare one media connection per account using cached routes and authorization, with no file reads or authorization imports. An unclaimed connection expires after 15 seconds. A normal download rechecks the message and can overlap those checks with the handshake even when no hint was submitted.
 
 ### Progress and recovery

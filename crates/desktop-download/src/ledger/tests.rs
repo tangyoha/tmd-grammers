@@ -108,6 +108,7 @@ fn add(l: &mut Ledger) -> oneshot::Receiver<Result<Answer>> {
     l.push(Call {
         query: ReadPart::cdn(vec![0; 16], 0),
         reply,
+        flight: None,
     });
     rx
 }
@@ -127,6 +128,58 @@ fn response(id: i64) -> Event {
         ),
     )
 }
+#[tokio::test(start_paused = true)]
+async fn queued_replays_and_protocol_errors_cannot_trigger_a_rotation() {
+    use crate::balance::Balance;
+    let (mut l, t, net) = setup();
+    let mut b = Balance::new(2);
+    b.start_large(8);
+    let start = Instant::now();
+    let mut jobs = BTreeMap::new();
+    let mut keep = Vec::new();
+    for i in 0..8 {
+        let mut ticket = b.reserve(start, 0).unwrap();
+        if ticket.slot.index == 0 {
+            keep.push(add(&mut l));
+            let f = Arc::new(Flight::default());
+            l.work.back_mut().unwrap().call.flight = Some(f.clone());
+            ticket.flight = Some(f);
+        }
+        jobs.insert(i, ticket);
+    }
+    let wire = Arc::new(());
+    let frame = l.send(&t, &net).unwrap().unwrap();
+    l.written(&frame, start, &wire);
+    let stamp = l.work[0].stamp.unwrap();
+    let tick = Duration::from_millis(250);
+    let at = start + Duration::from_secs(8);
+    assert_eq!(b.stalled(&jobs, at, 0), Some(jobs[&0].slot));
+    incoming(&mut l, 1, Event::All(vec![stamp.id], vec![1]), &net).unwrap();
+    assert!(l.work[0].due);
+    assert_eq!(b.stalled(&jobs, at + tick, 0), None);
+    let resend = l.send(&t, &net).unwrap().unwrap();
+    l.written(&resend, at + tick, &wire);
+    let end = at + WAIT;
+    assert_eq!(b.stalled(&jobs, end, 0), Some(jobs[&0].slot));
+    incoming(
+        &mut l,
+        2,
+        Event::Bad {
+            target: stamp.id,
+            seq: stamp.seq,
+            code: 20,
+            salt: None,
+        },
+        &net,
+    )
+    .unwrap();
+    assert!(matches!(
+        keep.remove(0).await.unwrap(),
+        Err(Error::Protocol)
+    ));
+    assert_eq!(b.stalled(&jobs, end + tick, 0), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn ack_followed_by_eof_reuses_inner_stamp_and_completes_once() {
     let (mut l, t, net) = setup();
@@ -358,6 +411,7 @@ async fn reset_reissues_all_batches_and_omits_cancelled_requests() {
         l.push(Call {
             query: ReadPart::cdn(vec![1; 6300], 0),
             reply,
+            flight: None,
         });
     }
     pending.pop();

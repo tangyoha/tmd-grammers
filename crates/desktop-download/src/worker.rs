@@ -2,7 +2,8 @@
 //! Cancellation of the last waiter interrupts dialing and cooldown immediately.
 use crate::{
     Error, Result,
-    authorization::{Authorized, Keyring, Plan, Temp},
+    authorization::{Authorized, Keyring, Plan, Start, Temp},
+    balance::Flight,
     ledger::{Call, Ledger},
     packet::{Answer, ReadPart},
     policy::Net,
@@ -86,10 +87,18 @@ impl Link {
         let task = tokio::spawn(worker.run(prepare));
         Self { tx, wake, task }
     }
+    #[cfg(test)]
     pub fn submit(&self, query: ReadPart) -> Result<Reply> {
+        self.submit_tracked(query, None)
+    }
+    pub fn submit_tracked(&self, query: ReadPart, flight: Option<Arc<Flight>>) -> Result<Reply> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(Call { query, reply })
+            .send(Call {
+                query,
+                reply,
+                flight,
+            })
             .map_err(|_| Error::LinkClosed)?;
         Ok(Reply {
             rx,
@@ -220,11 +229,17 @@ impl Worker {
             }
             let mut stream = None;
             if current.as_ref().is_none_or(|k| !k.live()) {
+                // Only a first dial with queued work may overlap another
+                // link's key exchange. Preparation never adds a waiter.
+                let early = !connected_before
+                    && !state.preparing
+                    && state.ledger.busy()
+                    && state.failures == 0;
                 let auth = interruptible(
                     state,
                     &mut self.rx,
                     &self.wake,
-                    self.keys.acquire(&self.plan, &self.net),
+                    self.keys.acquire(&self.plan, &self.net, early),
                 )
                 .await;
                 let Authorized { temp, start } = match auth {
@@ -232,19 +247,34 @@ impl Worker {
                     Err(Error::Cancelled) => continue,
                     Err(e) => return Err(e),
                 };
-                if let Some(s) = start {
-                    state.ledger.replace_key(s.session, s.acks);
-                    stream = Some(s.wire);
+                if let Some(Start::Bound {
+                    wire,
+                    session,
+                    acks,
+                }) = start
+                {
+                    state.ledger.replace_key(session, acks);
+                    stream = Some(Ok(wire));
                 } else {
                     let session =
                         Session::new(temp.first_salt, temp.offset).map_err(|_| Error::Auth)?;
                     state.ledger.replace_key(session, vec![]);
+                    if let Some(Start::Probed { budget, wire }) = start {
+                        // Binding and the last cancellation can wake the
+                        // same select. Never promote an abandoned probe.
+                        state.ledger.prune();
+                        if !state.ledger.busy() {
+                            continue;
+                        }
+                        state.retry.connect_timeout(budget);
+                        stream = Some(wire);
+                    }
                 }
                 current = Some(temp);
             }
             let temp = current.as_ref().unwrap();
             let candidate = match stream {
-                Some(w) => Ok(w),
+                Some(w) => w,
                 None => {
                     let route = &self.plan.route;
                     let hint = self.net.dial_hint(route.zone.id());
@@ -271,6 +301,9 @@ impl Worker {
                     state.ledger.connected();
                     self.stream(&mut w, state, temp).await
                 }
+                // A plain req_pq never used the shared key. A -404 here
+                // costs one network retry and cannot invalidate the binding.
+                Err(Error::KeyExpired) => Err(Error::Io),
                 Err(e) => Err(e),
             };
             let error = match result {
@@ -347,6 +380,7 @@ impl Worker {
     }
 
     async fn stream(&mut self, wire: &mut Wire, state: &mut State, temp: &Temp) -> Result<()> {
+        let stream = Arc::new(());
         loop {
             state.ledger.prune();
             while let Ok(job) = self.rx.try_recv() {
@@ -375,8 +409,10 @@ impl Worker {
                 }
                 if let Some(frame) = state.ledger.send(temp, &self.net)? {
                     wire.write(&frame.bytes, &self.net).await?;
+                    let sent = Instant::now();
+                    state.ledger.written(&frame, sent, &stream);
                     if frame.expect {
-                        state.watch.sent(Instant::now(), frame.size);
+                        state.watch.sent(sent, frame.size);
                     }
                     continue;
                 }
