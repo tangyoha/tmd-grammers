@@ -2,7 +2,7 @@
 //! destination and slot index, and can serve more than one CDN origin.
 use crate::{
     Config, Error, Guard, MAX_SESSIONS, PART, Result, Snapshot, WINDOW,
-    authorization::{Keyring, Plan},
+    authorization::{Keyring, Plan, Tag},
     balance::{Balance, IDLE, Slot, Ticket},
     packet::{Answer, ReadPart},
     policy::Net,
@@ -28,7 +28,7 @@ mod tests;
 struct Physical {
     zone: Zone,
     index: usize,
-    tag: [u8; 8],
+    tag: Tag,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Origin {
@@ -40,6 +40,11 @@ struct Socket {
     generation: u64,
     usage: HashMap<Origin, usize>,
     idle: Option<Instant>,
+}
+struct Prepared {
+    id: Physical,
+    socket: Socket,
+    deadline: Instant,
 }
 struct Region {
     balance: Balance,
@@ -55,9 +60,19 @@ struct State {
     // a media source, even if a new route uses the same numeric DC.
     regions: HashMap<Zone, Region>,
     sockets: HashMap<Physical, Socket>,
+    prepared: Option<Prepared>,
     last_dc: Option<Zone>,
 }
 impl State {
+    fn expire_preparation(&mut self, now: Instant, net: &Net) {
+        if self
+            .prepared
+            .take_if(|p| now >= p.deadline || p.socket.link.stopped())
+            .is_some()
+        {
+            net.stats.idle_closes.fetch_add(1, Relaxed);
+        }
+    }
     // Only the shared account ceiling can block a different source DC.
     // Rotate the final permit across ready DCs without changing file order.
     fn next_dc(&mut self, now: Instant) -> Option<Zone> {
@@ -90,6 +105,7 @@ impl State {
         });
     }
     fn reap(&mut self, now: Instant, net: &Net) -> Option<Instant> {
+        self.expire_preparation(now, net);
         let reaped: Vec<_> = self
             .regions
             .iter_mut()
@@ -116,6 +132,7 @@ impl State {
         self.regions
             .values()
             .filter_map(|r| r.balance.idle_deadline())
+            .chain(self.prepared.as_ref().map(|p| p.deadline))
             .chain(
                 self.sockets
                     .iter()
@@ -299,26 +316,22 @@ impl Lease {
         if state.sockets.get(&id).is_some_and(|s| s.link.stopped()) {
             state.sockets.remove(&id);
         }
-        let socket = state.sockets.entry(id).or_insert_with(|| {
-            let weak = Arc::downgrade(&self.hub);
-            let generation = self.hub.next();
-            let link = Link::open(
-                plan.clone(),
-                self.hub.net.clone(),
-                self.hub.keys.clone(),
-                move || {
-                    if let Some(h) = weak.upgrade() {
-                        h.timeout(id, generation);
-                    }
-                },
-            );
-            Socket {
-                link,
-                generation,
-                usage: HashMap::new(),
-                idle: None,
+        // Move slot zero (even mid-handshake) into the normal worker pool.
+        // A different authorization can never inherit a prepared session.
+        if state
+            .prepared
+            .as_ref()
+            .is_some_and(|p| p.id.zone == id.zone && id.index == 0)
+        {
+            let p = state.prepared.take().unwrap();
+            if p.id == id && p.deadline > Instant::now() && !p.socket.link.stopped() {
+                state.sockets.insert(id, p.socket);
             }
-        });
+        }
+        let socket = state
+            .sockets
+            .entry(id)
+            .or_insert_with(|| self.hub.socket(id, plan, false));
         let reply = socket.link.submit(query)?;
         self.hub.net.first(&self.hub.net.stats.first_request_ms);
         self.link = Some((id, socket.generation, origin.slot));
@@ -380,6 +393,59 @@ impl Drop for Lease {
 }
 
 impl Hub {
+    fn socket(self: &Arc<Self>, id: Physical, plan: &Plan, prepare: bool) -> Socket {
+        let weak = Arc::downgrade(self);
+        let generation = self.next();
+        let link = Link::open(
+            plan.clone(),
+            self.net.clone(),
+            self.keys.clone(),
+            prepare,
+            move || {
+                if let Some(h) = weak.upgrade() {
+                    h.timeout(id, generation);
+                }
+            },
+        );
+        Socket {
+            link,
+            generation,
+            usage: HashMap::new(),
+            idle: None,
+        }
+    }
+
+    /// One unclaimed connection per account, no file queue or request permit.
+    pub fn prepare(self: &Arc<Self>, plan: &Plan) -> bool {
+        let zone = plan.route.zone;
+        if !matches!(zone, Zone::Media(_)) || self.net.ready() != Ok(true) {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        state.expire_preparation(now, &self.net);
+        if state.prepared.is_some()
+            || state
+                .sockets
+                .iter()
+                .any(|(id, s)| id.zone == zone && !s.link.stopped())
+        {
+            return false;
+        }
+        let id = Physical {
+            zone,
+            index: 0,
+            tag: plan.tag(),
+        };
+        state.prepared = Some(Prepared {
+            id,
+            socket: self.socket(id, plan, true),
+            deadline: now + IDLE,
+        });
+        self.schedule.notify_one();
+        true
+    }
+
     pub fn register(&self, owner: u64) -> Result<()> {
         if self.state.lock().unwrap().jobs.insert(owner) {
             Ok(())
@@ -430,7 +496,7 @@ impl Hub {
         priority: i32,
         fresh: bool,
     ) -> Result<Lease> {
-        self.grant_while((owner, priority), source, offset, fresh, || true)
+        self.grant_while((owner, priority), source, offset, fresh, false, || true)
             .await
     }
     pub async fn grant_while(
@@ -439,6 +505,7 @@ impl Hub {
         source: Zone,
         offset: u64,
         fresh: bool,
+        large: bool,
         current: impl Fn() -> bool,
     ) -> Result<Lease> {
         let dc = source;
@@ -492,11 +559,11 @@ impl Hub {
                     outstanding + 1 != cap || s.regions.len() == 1 || s.next_dc(now) == Some(dc);
                 let r = s.regions.get_mut(&dc).unwrap();
                 let n = r.balance.in_flight();
-                if outstanding < cap
-                    && turn
-                    && r.queue.head(n > 0, now) == Some(demand)
-                    && let Some(ticket) = r.balance.reserve(now, pause, false)
-                {
+                let ready = outstanding < cap && turn && r.queue.head(n > 0, now) == Some(demand);
+                if ready && fresh && large && matches!(source, Zone::Media(_)) {
+                    r.balance.start_large(cap);
+                }
+                if ready && let Some(ticket) = r.balance.reserve(now, pause, false) {
                     r.queue.remove(owner, demand);
                     w.admitted = true;
                     self.net

@@ -104,6 +104,9 @@ impl Entity {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Media {
+    /// Routing hint for this process only, never an IPC credential or input.
+    #[serde(skip)]
+    pub dc: i32,
     pub kind: &'static str,
     pub id: String,
     pub size: u64,
@@ -140,6 +143,7 @@ impl Media {
                     .next()
                     .unwrap_or_default();
                 Some(Self {
+                    dc: p.dc_id,
                     kind: "photo",
                     id: format!("photo:{}", p.id),
                     size,
@@ -158,6 +162,7 @@ impl Media {
                     return None;
                 };
                 let mut info = Self {
+                    dc: d.dc_id,
                     kind: "document",
                     id: format!("document:{}", d.id),
                     size: d.size.try_into().ok()?,

@@ -65,7 +65,8 @@ reply(
         max_bytes=hello["max_bytes"],
         identity=identity,
         binding=("b" if not first and mode == "changed_api" else "a") * 64,
-        capabilities=[] if mode == "old" else hello["require"],
+        capabilities=[] if mode == "old" else hello["require"] + (["prepare_download"] if mode == "prepare" else []),
+        prepare_min_bytes=16 << 20,
     ),
     "ready",
 )
@@ -82,6 +83,10 @@ for line in sys.stdin.buffer:
     op = cmd["op"]
     args = cmd.get("args", {})
     mark(op)
+    if mode == "prepare" and op == "prepare_download":
+        assert args == dict(peer="-1000123456789", message_id=41, media_id="document:74", size=16 << 20)
+        delayed = number
+        continue
     if mode == "multi":
         if op == "download":
             assert args["path"] not in transfers.values()
@@ -110,6 +115,8 @@ for line in sys.stdin.buffer:
         reply(number, True)
         break
     if op == "ping":
+        if mode == "prepare":
+            reply(delayed, True)
         reply(number, True)
     elif op == "status":
         if mode == "burst" and active:

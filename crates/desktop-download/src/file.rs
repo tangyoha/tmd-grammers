@@ -36,6 +36,16 @@ pub struct Access {
     pub version: u64,
     pub home: bool,
 }
+impl Access {
+    fn plan(self, dc: i32, route: Route) -> Plan {
+        let trust = Trust::Account {
+            permanent: Arc::new(AuthKey::from_bytes(self.key)),
+            dc,
+            version: self.version,
+        };
+        Plan { route, trust }
+    }
+}
 
 /// Document control plane. An implementation may borrow the IPC account.
 /// No host future is spawned on the network runtime.
@@ -128,6 +138,15 @@ impl<H: Host> Drop for File<'_, H> {
     }
 }
 impl Engine {
+    /// Start one media handshake using an already confirmed authorization.
+    /// This hint never calls the host, waits for a slot or submits a file RPC.
+    pub fn prepare(&self, dc: i32, opts: &[tl::enums::DcOption], access: Access) -> bool {
+        let Ok(route) = Route::choose(opts, Zone::Media(dc), &self.hub.net) else {
+            return false;
+        };
+        self.hub.prepare(&access.plan(dc, route))
+    }
+
     async fn source<H: Host>(
         &self,
         host: &H,
@@ -135,20 +154,16 @@ impl Engine {
         opts: &[tl::enums::DcOption],
         stale: Option<u64>,
     ) -> Result<(Plan, u64, bool)> {
-        let regular = Route::choose(opts, Zone::Regular(dc), &self.hub.net)?;
         let route = Route::choose(opts, Zone::Media(dc), &self.hub.net)?;
         self.hub.net.wait().await?;
         // Do not auto-retry authorization side effects. A server wait still
         // applies to the other workers belonging to this account.
-        let Access { key, version, home } = host.access(dc, stale).await.map_err(|e| match e {
+        let access = host.access(dc, stale).await.map_err(|e| match e {
             Error::Limit(_) | Error::Wait(_) | Error::AuthorizationLost => self.hub.net.observed(e),
             _ => e,
         })?;
-        let trust = Trust::Account {
-            permanent: Arc::new(AuthKey::from_bytes(key)),
-            regular,
-        };
-        Ok((Plan { route, trust }, version, home))
+        let (version, home) = (access.version, access.home);
+        Ok((access.plan(dc, route), version, home))
     }
     pub async fn open<'a, H: Host>(
         &self,
@@ -206,6 +221,18 @@ impl<H: Host> File<'_, H> {
             .max(1)
     }
     pub async fn read(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
+        self.read_pending(offset, length, self.total.saturating_sub(offset))
+            .await
+    }
+
+    /// The writer knows which checkpoint blocks survived verification. A low
+    /// offset by itself does not imply the rest of the file still needs I/O.
+    pub async fn read_pending(
+        &self,
+        offset: u64,
+        length: usize,
+        remaining: u64,
+    ) -> Result<Vec<u8>> {
         if !offset.is_multiple_of(PART as u64)
             || length == 0
             || length > 4 * PART
@@ -224,10 +251,11 @@ impl<H: Host> File<'_, H> {
             .acquire_many(n as u32)
             .await
             .map_err(|_| Error::Cancelled)?;
+        let large = remaining.min(self.total) >= crate::LARGE_FILE;
         let result = if n == 1 {
-            self.piece(offset).await
+            self.piece(offset, large).await
         } else {
-            try_join_all((0..n).map(|i| self.piece(offset + (i * PART) as u64)))
+            try_join_all((0..n).map(|i| self.piece(offset + (i * PART) as u64, large)))
                 .await
                 .map(|parts| parts.concat())
         };
@@ -355,7 +383,7 @@ impl<H: Host> File<'_, H> {
         }
         Ok(Answer::Bytes(buf))
     }
-    async fn piece(&self, offset: u64) -> Result<Vec<u8>> {
+    async fn piece(&self, offset: u64, large: bool) -> Result<Vec<u8>> {
         let hub = &self.engine.hub;
         let mut recovery = Recovery::default();
         let mut fresh = true;
@@ -369,6 +397,7 @@ impl<H: Host> File<'_, H> {
                         v.source.route.zone,
                         offset,
                         fresh,
+                        large && v.cdn.is_none(),
                         || Arc::ptr_eq(&self.current.borrow(), &v),
                     )
                     .await?;

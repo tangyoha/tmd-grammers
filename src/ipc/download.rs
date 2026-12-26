@@ -219,14 +219,18 @@ impl Service<'_> {
         };
         let mut last = None;
         let prior = accounting.retries.get();
+        // download_to reports every verified checkpoint byte before it polls
+        // the first missing range, including non-contiguous resumed blocks.
+        let remaining = std::cell::Cell::new(item.size);
         let disk = transfer::download_to(
             target,
             &identity,
             item.size,
             workers,
             part_size,
-            |offset, len| input.read(offset, len),
+            |offset, len| input.read(offset, len, remaining.get()),
             |bytes, total| {
+                remaining.set(total.saturating_sub(bytes));
                 if bytes >= accounting.reported.get() && (bytes == total
                     || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(400)))
                 {
@@ -284,6 +288,11 @@ impl Service<'_> {
             .map_err(|_| "read_result")??
             {
                 return Ok(done);
+            }
+            // If the producer did not prepare this job earlier, overlap one
+            // media dial with the mandatory fresh peer/message checks.
+            if item.size >= desktop_download::LARGE_FILE {
+                self.prepare_download(&(&item).into());
             }
             let accounting = Accounting::default();
             self.budget

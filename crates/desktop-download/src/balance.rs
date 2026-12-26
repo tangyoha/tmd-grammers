@@ -6,6 +6,8 @@ use tokio::time::Instant;
 pub(crate) const IDLE: Duration = Duration::from_secs(15);
 const SLOW: Duration = Duration::from_secs(8);
 const INITIAL: usize = 4 * PART;
+const LARGE_SESSIONS: usize = 4;
+const LARGE_INITIAL: usize = 8 * PART;
 const MAX: usize = PART * WINDOW;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -37,6 +39,7 @@ struct Session {
 pub(crate) struct Balance {
     live: Vec<Session>,
     maximum: usize,
+    large_started: bool,
     next_generation: u64,
     timeouts: u8,
     last_remove: Option<(usize, Instant)>,
@@ -49,6 +52,7 @@ impl Balance {
         let mut result = Self {
             live: Vec::with_capacity(MAX_SESSIONS),
             maximum: maximum.clamp(1, MAX_SESSIONS),
+            large_started: false,
             next_generation: 0,
             timeouts: 0,
             last_remove: None,
@@ -57,6 +61,24 @@ impl Balance {
         };
         result.append();
         result
+    }
+
+    /// One launch per active period, even if several files share this DC.
+    /// Never undo a retirement or reduce a window learned from actual reads.
+    pub fn start_large(&mut self, requests: usize) {
+        if self.large_started || self.last_remove.is_some() || self.timeouts > 0 {
+            return;
+        }
+        self.large_started = true;
+        let count = LARGE_SESSIONS.min(self.maximum).min(requests);
+        while self.count() < count {
+            self.append();
+        }
+        if count == LARGE_SESSIONS && self.count() == count {
+            for session in &mut self.live {
+                session.limit = session.limit.max(LARGE_INITIAL);
+            }
+        }
     }
 
     fn append(&mut self) {
@@ -192,6 +214,7 @@ impl Balance {
         }
         let count = self.count();
         self.live.clear();
+        self.large_started = false;
         self.timeouts = 0;
         self.last_remove = None;
         self.consecutive = 0;
@@ -214,6 +237,26 @@ mod tests {
             assert!(b.finish(t, now, true, 0).is_none());
         }
     }
+    #[test]
+    fn large_start_does_not_overrule_feedback_or_propagate_to_new_sessions() {
+        let mut b = Balance::new(8);
+        let now = Instant::now();
+        b.start_large(128);
+        assert_eq!(b.capacity(), 32 * PART);
+        round(&mut b, now);
+        assert_eq!((b.count(), b.capacity()), (5, 40 * PART));
+        let slot = b.live[0].slot;
+        for _ in 0..8 {
+            b.timed_out(slot, now);
+        }
+        b.start_large(128);
+        assert_eq!(b.count(), 3);
+        assert!(b.reap(now + IDLE));
+        assert_eq!(b.capacity(), 12 * PART);
+        b.start_large(128);
+        assert_eq!(b.capacity(), 32 * PART);
+    }
+
     #[test]
     fn a_rehomed_request_never_raises_or_cuts_a_window() {
         let mut b = Balance::new(8);

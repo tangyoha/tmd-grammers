@@ -23,6 +23,8 @@ pub const PART: usize = 128 * 1024;
 pub const MAX_SESSIONS: usize = 8;
 pub const WINDOW: usize = 16;
 pub const MAX_PER_FILE: usize = 256;
+/// Enough missing data to fill even a fully grown DC window.
+pub const LARGE_FILE: u64 = (MAX_SESSIONS * WINDOW * PART) as u64;
 pub const ENGINE: &str = "desktop-download";
 
 /// The last piece may be short. Offsets themselves must still be aligned.

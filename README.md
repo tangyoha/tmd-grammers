@@ -113,8 +113,12 @@ The default `schedule="priority"` allows up to four active files. Each data cent
 | --- | --- |
 | `schedule="single"` | One file at a time, with the same adaptive scheduler. Select one mode per worker. |
 | `connections` | Up to 8 connections per media data center, or 1 on a regular route. Use `connections=2` to lower the ceiling. |
-| Request window | 128 KiB per part. Each connection starts at 4 parts and grows to 16. The account allows up to 128 outstanding parts. |
+| Request window | Parts are 128 KiB. With at least 16 MiB left after checkpoint verification, a cold media DC starts at 4 connections × 8 parts. Smaller jobs start at 1 × 4. Lower connection caps start at up to 3 × 4. Windows grow to 16 parts per connection, with up to 128 outstanding parts per account. |
 | Resume and idle time | Resume records support 128, 256 and 512 KiB blocks. After 15 seconds idle, the worker closes download connections, keeps valid authorization and the session count, and resets the windows. |
+
+The first media connection binds its own temporary key directly to the confirmed permanent authorization for the file DC. A regular fallback still uses a regular temporary key. Concurrent files share the DC's adaptive window and backoff.
+
+After a single-message lookup, a producer that has accepted a download can call `await user.prepare_download(chat_id, message_id, media_id, size)` before queuing it. A true result means the SDK submitted a hint. Start the download as soon as it is ready. The worker can prepare one media connection per account using cached routes and authorization, with no file reads or authorization imports. An unclaimed connection expires after 15 seconds. A normal download rechecks the message and can overlap those checks with the handshake even when no hint was submitted.
 
 ### Progress and recovery
 

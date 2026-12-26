@@ -26,6 +26,38 @@ async fn the_hosts_own_connection_seeds_the_first_download_dial() {
 }
 
 #[tokio::test]
+async fn reimport_with_the_same_key_discards_the_prepared_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut p = plan(listener.local_addr().unwrap());
+    let e = engine();
+    seed(&e.hub.keys, &p);
+    assert!(e.hub.prepare(&p));
+    timeout(Duration::from_secs(4), async {
+        let mut old = Peer::accept(&listener, true).await;
+        let crate::authorization::Trust::Account { version, .. } = &mut p.trust else {
+            unreachable!()
+        };
+        *version += 1;
+        seed(&e.hub.keys, &p);
+        let mut lease = e.hub.grant(1, p.route.zone, 0, 0, true).await.unwrap();
+        let serve = async {
+            assert!(old.requests().await.is_none());
+            let mut new = Peer::accept(&listener, true).await;
+            let request = new.batch(1).await;
+            new.respond(request[0].id, vec![8; PART]).await;
+        };
+        let read = lease.call(&p, || ReadPart::source(location(), 0));
+        let (answer, ()) = tokio::join!(read, serve);
+        assert!(matches!(answer.unwrap(), Answer::Bytes(v) if v == vec![8; PART]));
+        assert!(lease.finish());
+    })
+    .await
+    .unwrap();
+    let s = e.snapshot();
+    assert_eq!((s.probes, s.file_requests), (2, 1));
+}
+
+#[tokio::test]
 async fn two_jobs_share_one_link_cancelling_one_does_not_kill_the_other() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let plan = plan(listener.local_addr().unwrap());
@@ -176,12 +208,29 @@ async fn cancelled_capacity_waiters_never_block_another_job() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn large_start_only_applies_to_fresh_media_demand() {
+    for (zone, fresh) in [
+        (Zone::Regular(4), true),
+        (Zone::Cdn(203), true),
+        (Zone::Media(4), false),
+    ] {
+        let e = engine();
+        let _lease = e
+            .hub
+            .grant_while((1, 0), zone, 0, fresh, true, || true)
+            .await
+            .unwrap();
+        assert_eq!(e.window_bytes(), 4 * PART);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_superseded_sender_cannot_reinsert_a_high_priority_queue_entry() {
     let e = engine();
     let h = &e.hub;
     let a = h.grant(1, Zone::Media(4), 0, 0, true).await.unwrap();
     let removed = h
-        .grant_while((2, 100), Zone::Media(4), 0, true, || false)
+        .grant_while((2, 100), Zone::Media(4), 0, true, true, || false)
         .await;
     assert!(matches!(removed, Err(Error::Moved)));
     let b = timeout(

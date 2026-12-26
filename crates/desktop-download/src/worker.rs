@@ -68,6 +68,7 @@ impl Link {
         plan: Plan,
         net: Arc<Net>,
         keys: Arc<Keyring>,
+        prepare: bool,
         timed_out: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         // At most 256 requests per job are admitted by the scheduler. A link can
@@ -82,7 +83,7 @@ impl Link {
             wake: wake.clone(),
             timed_out: Box::new(timed_out),
         };
-        let task = tokio::spawn(worker.run());
+        let task = tokio::spawn(worker.run(prepare));
         Self { tx, wake, task }
     }
     pub fn submit(&self, query: ReadPart) -> Result<Reply> {
@@ -131,6 +132,9 @@ impl Drop for Activity {
 }
 
 struct State {
+    // Only the first connection can run without a request. From the first
+    // submit onward the ordinary last-waiter cancellation rules apply.
+    preparing: bool,
     ledger: Ledger,
     retry: Retry,
     watch: Watch,
@@ -138,8 +142,9 @@ struct State {
     replacements: u8,
 }
 impl State {
-    fn new() -> Result<Self> {
+    fn new(preparing: bool) -> Result<Self> {
         Ok(Self {
+            preparing,
             ledger: Ledger::new(Session::new(0, 0).map_err(|_| Error::Auth)?, vec![]),
             retry: Retry::default(),
             watch: Watch::new(Instant::now()),
@@ -150,28 +155,34 @@ impl State {
 }
 
 async fn interruptible<T>(
-    ledger: &mut Ledger,
+    state: &mut State,
     rx: &mut mpsc::UnboundedReceiver<Call>,
     wake: &Notify,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     tokio::pin!(work);
     loop {
-        ledger.prune();
-        if !ledger.busy() {
+        state.ledger.prune();
+        if !state.preparing && !state.ledger.busy() {
             return Err(Error::Cancelled);
         }
         tokio::select! {
             result=&mut work=>return result,
             _=wake.notified()=>(),
-            cmd=rx.recv()=>match cmd {Some(c)=>ledger.push(c),None=>return Err(Error::Cancelled)}
+            cmd=rx.recv()=>match cmd {
+                Some(c) => {
+                    state.preparing = false;
+                    state.ledger.push(c);
+                }
+                None => return Err(Error::Cancelled)
+            }
         }
     }
 }
 
 impl Worker {
-    async fn run(mut self) {
-        let mut state = match State::new() {
+    async fn run(mut self, prepare: bool) {
+        let mut state = match State::new(prepare) {
             Ok(s) => s,
             Err(e) => {
                 self.stop(e);
@@ -201,7 +212,7 @@ impl Worker {
         let mut connected_before = false;
         loop {
             state.ledger.prune();
-            while !state.ledger.busy() {
+            while !state.preparing && !state.ledger.busy() {
                 let Some(call) = self.rx.recv().await else {
                     return Ok(());
                 };
@@ -210,7 +221,7 @@ impl Worker {
             let mut stream = None;
             if current.as_ref().is_none_or(|k| !k.live()) {
                 let auth = interruptible(
-                    &mut state.ledger,
+                    state,
                     &mut self.rx,
                     &self.wake,
                     self.keys.acquire(&self.plan, &self.net),
@@ -237,15 +248,17 @@ impl Worker {
                 None => {
                     let route = &self.plan.route;
                     let hint = self.net.dial_hint(route.zone.id());
+                    let budget = state.retry.connect_timeout(hint);
                     interruptible(
-                        &mut state.ledger,
+                        state,
                         &mut self.rx,
                         &self.wake,
-                        route.connect(&self.net, state.retry.connect_timeout(hint)),
+                        route.connect(&self.net, budget),
                     )
                     .await
                 }
             };
+            state.preparing = false;
             let result = match candidate {
                 Ok(mut w) => {
                     if connected_before {
@@ -273,14 +286,7 @@ impl Worker {
             let delay = match error {
                 Error::Cancelled => continue,
                 Error::Paused => {
-                    match interruptible(
-                        &mut state.ledger,
-                        &mut self.rx,
-                        &self.wake,
-                        self.net.wait(),
-                    )
-                    .await
-                    {
+                    match interruptible(state, &mut self.rx, &self.wake, self.net.wait()).await {
                         Ok(_) | Err(Error::Cancelled) => continue,
                         Err(e) => return Err(e),
                     }
@@ -327,7 +333,7 @@ impl Worker {
                 return Err(Error::RetryBudget);
             }
             if !delay.is_zero() {
-                match interruptible(&mut state.ledger, &mut self.rx, &self.wake, async {
+                match interruptible(state, &mut self.rx, &self.wake, async {
                     sleep(delay).await;
                     Ok(())
                 })

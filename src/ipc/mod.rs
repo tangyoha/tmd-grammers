@@ -4,6 +4,7 @@ mod delivery;
 mod download;
 mod engine;
 mod paths;
+mod prepare;
 pub(super) mod probe;
 #[cfg(windows)]
 pub(crate) mod repair;
@@ -66,6 +67,7 @@ enum Command {
     Shutdown,
     Cancel { target: u64 },
     Read(Query),
+    PrepareDownload(prepare::Target),
     Download(download::Item),
     Send(tdl_rust::user::delivery::Send),
     Cleanup(delivery::Cleanup),
@@ -83,6 +85,7 @@ struct Service<'a> {
     peer_cache_error: std::cell::Cell<bool>,
     budget: queue::RetryBudget,
     paths: download::Reservations,
+    hints: prepare::Hints,
     cleanup_pending: std::cell::Cell<u64>,
 }
 
@@ -105,7 +108,15 @@ impl Service<'_> {
             }
             Query::Messages { peer, ids } => {
                 let d = user.resolve(&peer).await?;
-                json!(user.messages(&d, &ids).await?)
+                let rows = user.messages(&d, &ids).await?;
+                if let ([id], [row]) = (&ids[..], &rows[..]) {
+                    let media = row
+                        .as_ref()
+                        .filter(|m| !m.unsupported)
+                        .and_then(|m| m.media.as_ref());
+                    self.hints.observe(&d.chat.id, *id, media);
+                }
+                json!(rows)
             }
             Query::History { peer, page } => json!(user.history(&peer, page).await?),
             Query::ForumTopics { peer, page } => json!(user.forum_topics(&peer, page).await?),
@@ -176,6 +187,10 @@ impl Service<'_> {
                         let id=frame.id;
                         match frame.request {
                             Command::Ping=>self.out.finish(id,Ok(json!(true))).await?,
+                            Command::PrepareDownload(target)=>{
+                                let started = self.prepare_download(&target);
+                                self.out.finish(id, Ok(json!(started))).await?;
+                            }
                             Command::Status=>{
                                 if let Err(reason)=self.user.pool.check_session() {
                                     self.out.finish(id,Err(reason)).await?;
@@ -307,6 +322,7 @@ pub(super) async fn serve(
         part_size,
         budget: queue::RetryBudget::default(),
         paths: Default::default(),
+        hints: Default::default(),
         cleanup_pending: Default::default(),
         peer_cache_error: std::cell::Cell::new(false),
         cache,

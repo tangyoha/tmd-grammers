@@ -203,6 +203,24 @@ class UserPipeTests(CheckedLoop):
         client = UserClient(self.root, connections=2)
         self.assertEqual((client.schedule, client.connections), ("priority", 2))
 
+    async def test_preparation_is_optional_never_starts_a_worker_or_waits_for_the_network(self):
+        target = (*self.job[:3], 16 << 20)
+        client = self.client("prepare")
+        self.assertFalse(await client.prepare_download(*target))
+        self.assertFalse(self.log.exists())
+        await client.start()
+        self.assertFalse(await client.prepare_download(*self.job[:-1]))
+        # This peer withholds its answer until the next ping.
+        self.assertTrue(await asyncio.wait_for(client.prepare_download(*target), 1))
+        self.assertTrue(await client.ping())
+        await client.close()
+        self.assertFalse(await client.prepare_download(*target))
+        previous = self.client("cancel")
+        await previous.start()
+        self.assertFalse(await previous.prepare_download(*target))
+        self.assertTrue(await previous.ping())
+        self.assertEqual(self.log.read_text().splitlines().count("prepare_download"), 1)
+
     async def test_priority_slots_order_duplicate_and_queued_cancel(self):
         client = self.client("multi")
         await client.start()

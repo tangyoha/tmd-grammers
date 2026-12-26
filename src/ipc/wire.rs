@@ -23,6 +23,7 @@ pub const CAPS: &[&str] = &[
     "album",
     "discussion",
     "permissions",
+    "prepare_download",
     "download",
     "cancel",
     "status",
@@ -206,7 +207,8 @@ impl Output {
                 0,
                 "ready",
                 &json!({"version":env!("CARGO_PKG_VERSION"),
-            "capabilities":CAPS,"max_bytes":LIMIT,"identity":identity,"binding":binding}),
+            "capabilities":CAPS,"prepare_min_bytes":desktop_download::LARGE_FILE,
+            "max_bytes":LIMIT,"identity":identity,"binding":binding}),
             )?)
             .map_err(|_| "output")
     }
@@ -256,6 +258,14 @@ mod tests {
             };
             out.ready(&me, &"a".repeat(64)).unwrap();
             let frame: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+            let ready = &frame["data"];
+            assert_eq!(ready["prepare_min_bytes"], desktop_download::LARGE_FILE);
+            assert!(
+                ready["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("prepare_download"))
+            );
             let identity = &frame["data"]["identity"];
             assert_eq!(identity["premium"], premium);
             assert_eq!(

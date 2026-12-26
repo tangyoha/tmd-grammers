@@ -9,6 +9,9 @@ impl Backend {
     pub fn new(req: &Request, pool: &FilePool, workers: usize) -> Result<Self> {
         pool.desktop_engine(workers, req.desktop_rate).map(Self)
     }
+    pub fn prepare(&self, pool: &FilePool, dc: i32) -> bool {
+        pool.prepare_desktop(&self.0, dc)
+    }
     pub async fn open<'a, 'b>(&self, id: u64, source: &'a Source<'b>) -> Result<Reader<'a, 'b>> {
         let info = source.description().await.map_err(|e| e.stage())?;
         self.0
@@ -111,8 +114,11 @@ impl Reader<'_, '_> {
     pub fn workers(&self, block: usize) -> usize {
         self.0.workers(block)
     }
-    pub async fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.0.read(offset, len).await.map_err(file_error)
+    pub async fn read(&self, offset: u64, len: usize, remaining: u64) -> Result<Vec<u8>> {
+        self.0
+            .read_pending(offset, len, remaining)
+            .await
+            .map_err(file_error)
     }
     pub fn retries(&self) -> u32 {
         self.0.retries()
