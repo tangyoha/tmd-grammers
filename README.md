@@ -47,11 +47,11 @@ Use CPython **3.11–3.15** in a virtual environment. Choose the wheel for your 
 3. Activate your virtual environment and run the following commands.
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.1
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.2
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-Once `0.7.1` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
+Once `0.7.2` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
 
 ## Configuration
 
@@ -134,9 +134,13 @@ Stop the downloader before inspecting pending operations. Keep the original data
 python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
-Applications can pass a per-call `attempt` to `UserClient.deliver`. Under the pipe lock, successful encoding and `attempt.reserve(db)` share the intent transaction. The SDK commits a definite non-send or rejection with `attempt.refund(db)` only for the corresponding request. Both callbacks must use the provided connection synchronously without committing or waiting for I/O. A crash after commit, a broken pipe or an ambiguous result leaves the reservation in place. Album receipts apply per member and an explicit retry reuses its original random IDs.
+The 0.7.2 SDK and worker require the IPC v2 capability `publish_ticket`. Upgrade both with the matching application. Keep the current journal, download receipts and encrypted worker profile together. Restoring one older snapshot can invalidate send history.
 
-`--confirmed` records verified destination message IDs in member order. `--verified-absent` changes only the delivery journal. Multiple tasks may share the same operation. For TMD 3.0.3, stop the application and run `python -m module.recover_sends sessions/user-v2.db` to review tasks at their limit. This tool uses `Journal.recovery()` to commit a decision and the selected task's progress together without sending anything.
+After binding a journal, assign its `ticket_handler` and call `await user.recover_tickets(journal)` before scanning. For durable tasks, `attempt.stage(db, ticket)` links the selected members to a new ticket and returns `True`. The handler `ticket_handler(db, ticket, unknown_ids)` runs in the receipt transaction, including at restart. Both callbacks run synchronously on the supplied connection. Neither may commit or perform network I/O. For temporary tasks, return `False` and update in-memory state in `attempt.settled(unknown_ids)` after commit.
+
+Preparation, uploading and definite rejections consume no attempts. The worker persists an armed record immediately before invoking Telegram, then persists the result before replying. A crash between those writes counts as one uncertain outcome, even if the RPC had yet to reach the network. An explicit `retry=True` may retry an identical single send with the same random ID, up to three uncertain outcomes. A changed request, incomplete album, missing linked record or unproven legacy history requires review. Recovery does not delete files. Cleanup needs a direct, complete, committed receipt in the same worker generation, with no earlier ambiguity.
+
+`--confirmed` records verified destination message IDs in member order. `--verified-absent` changes only the delivery journal. Multiple tasks may share the same operation. For TMD 3.0.3, stop the application and run `python -m module.recover_sends sessions/user-v2.db` to review paused and unfinished publications. This tool uses `Journal.recovery()` to commit a decision and the selected task's progress together without sending anything. After checking absence, only the original selection and content may be retried. Never clear a linked ticket by hand.
 
 The worker commits completed files and receipts without overwriting existing targets. It uses open handles on [Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info), `renameat2(RENAME_NOREPLACE)` on Linux and `renameatx_np(RENAME_EXCL)` on macOS. A path outside the download root, a file conflict or an unsupported filesystem stops the operation and preserves recovery state.
 

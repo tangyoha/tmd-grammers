@@ -10,6 +10,7 @@ use grammers_client::{
     tl::{enums as e, types as t},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs::File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -37,6 +38,7 @@ pub struct Member {
     pub size: Option<u64>,
     pub group_id: Option<String>,
     pub edit_date: Option<i32>,
+    pub source_digest: Option<String>,
     pub text: String,
     pub entities: Vec<Entity>,
     pub file: Option<LocalFile>,
@@ -176,6 +178,13 @@ impl Send {
                 || (m.file.is_some() != (self.mode == Mode::Upload))
                 || (m.file.is_some() && m.media_id.is_none())
                 || (self.mode == Mode::Forward && (!m.text.is_empty() || !m.entities.is_empty()))
+                || m.source_digest.as_ref().is_some_and(|digest| {
+                    self.mode != Mode::Forward
+                        || digest.len() != 64
+                        || !digest
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
                 || (self.members.len() > 1
                     && (m.media_id.is_none()
                         || m.group_id.is_none()
@@ -226,6 +235,20 @@ fn album_kind(kind: &str) -> Result<&'static str> {
     }
 }
 
+// ForwardMessages takes only message IDs. A second edit can have exactly
+// the same Telegram timestamp, so compare portable text and entities too.
+fn source_digest(text: &str, entities: &[e::MessageEntity]) -> Result<String> {
+    let entities = entities
+        .iter()
+        .map(|raw| {
+            let e = Entity::from_tl(raw).ok_or("source_changed")?;
+            Ok((e.kind, e.offset, e.length, e.value))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let canonical = serde_json::to_vec(&(text, entities)).map_err(|_| "source_changed")?;
+    Ok(format!("{:x}", Sha256::digest(canonical)))
+}
+
 fn check_source(
     d: &Dialog,
     dest: &Dialog,
@@ -248,6 +271,11 @@ fn check_source(
         return Err("content_protected");
     }
     if m.grouped_id.map(|i| i.to_string()) != member.group_id || m.edit_date != member.edit_date {
+        return Err("source_changed");
+    }
+    if let Some(expected) = &member.source_digest
+        && &source_digest(&m.message, m.entities.as_deref().unwrap_or_default())? != expected
+    {
         return Err("source_changed");
     }
     let media = m.media.as_ref().and_then(Media::from_tl);
@@ -541,11 +569,32 @@ mod tests {
             size: Some(7),
             group_id: Some("55".into()),
             edit_date: None,
+            source_digest: None,
             text: String::new(),
             entities: vec![],
             file: None,
         }
     }
+    #[test]
+    fn forward_source_digest_matches_canonical_utf8_and_preserves_link_targets() {
+        let link = |url: &str| {
+            e::MessageEntity::TextUrl(t::MessageEntityTextUrl {
+                offset: 0,
+                length: 2,
+                url: url.into(),
+            })
+        };
+        let expected = "48d76f2cacac1e63ae631620705fcdb301708d3ef0c06b1913db0c2ffe779e36";
+        assert_eq!(
+            source_digest("图文🚀", &[link("https://example.org/a")]).unwrap(),
+            expected
+        );
+        assert_ne!(
+            source_digest("图文🚀", &[link("https://example.org/b")]).unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn sender_limits_count_characters_and_preserve_utf16_entity_ranges() {
         for (premium, caption, body) in [(false, 1024, 4096), (true, 4096, 8192)] {
@@ -666,6 +715,9 @@ mod tests {
                 media_id: None,
                 size: None,
                 group_id: None,
+                source_digest: Some(
+                    "aa5598c670c7f9c9ab8594d942390dad96b52631bfb78d060476b9a719365947".into(),
+                ),
                 ..member(8)
             }],
         };
@@ -695,6 +747,9 @@ mod tests {
         header.reply_to_msg_id = Some(41);
         msg.reply_to = Some(header.clone().into());
         assert_eq!(check(&msg), Ok(()));
+        msg.message = "edited within the same second".into();
+        assert_eq!(check(&msg), Err("source_changed"));
+        msg.message.clear();
         header.reply_to_top_id = Some(42);
         msg.reply_to = Some(header.into());
         assert_eq!(check(&msg), Err("send_not_sent"));

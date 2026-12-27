@@ -47,11 +47,11 @@
 3. 激活虚拟环境，运行以下命令。
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.1
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.2
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-确认 PyPI 已有 `0.7.1` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
+确认 PyPI 已有 `0.7.2` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
 
 ## 配置
 
@@ -134,9 +134,13 @@ if __name__ == "__main__":
 python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
-应用可以给 `UserClient.deliver` 传入本次的 `attempt`。SDK 在取得管道写锁并成功编码后，在同一笔 SQLite 事务内登记投递和调用 `attempt.reserve(db)`。只在该请求明确未发或被拒时，才把状态和 `attempt.refund(db)` 一起提交。两个回调都应同步执行，使用传入的连接，不自行提交或等待网络。进程在提交后崩溃、管道断开或结果不明时保留这次记录。相册按成员保留已确认回执，显式重试沿用原随机号。
+0.7.2 的 SDK 和引擎要求 IPC v2 支持 `publish_ticket`。请与应用一起升级，备份时同时保留最新投递日志、下载回执和加密账号目录。单独恢复某一侧的旧快照可能破坏发送记录。
 
-`--confirmed` 按成员顺序登记核实过的目标消息 ID。`--verified-absent` 只修改投递日志，无法判断应用中哪条任务需要恢复。使用 TMD 3.0.3 时，请在停机后运行 `python -m module.recover_sends sessions/user-v2.db` 核对已达上限的任务。恢复工具在 `Journal.recovery()` 的独占事务中同时处理日志和所选任务，不会发送消息。
+绑定日志后，先注册 `journal.ticket_handler` 并执行 `await user.recover_tickets(journal)`，再扫描任务。持久任务的 `attempt.stage(db, ticket)` 将所选成员关联到本次票据并返回 `True`。收到回执或启动恢复时，`ticket_handler(db, ticket, unknown_ids)` 和回执在同一事务内结算。两个回调同步使用传入的连接，不自行提交或等待网络。临时任务返回 `False`，提交后在 `attempt.settled(unknown_ids)` 中更新内存进度。
+
+准备、上传暂存和明确拒绝不占次数。引擎在调用 Telegram 前写入即将发布的标记，回复前再保存结果。两次落盘之间崩溃，可能尚未真正发出请求，仍会按一次结果未知处理。显式传入 `retry=True` 时，仅原内容完全一致的单条未知发送可沿用原随机号，累计三次未知即暂停。请求变化、相册回执不全、已关联票据缺失和缺乏原始证明的旧记录都需要核对。恢复过程保留文件。只有本轮同一进程直接返回完整成功、回执已提交且之前没有过不确定结果时，才可请求清理。
+
+`--confirmed` 按成员顺序登记核实过的目标消息 ID。`--verified-absent` 只修改投递日志，无法判断应用中哪条任务需要恢复。使用 TMD 3.0.3 时，请在停机后运行 `python -m module.recover_sends sessions/user-v2.db` 核对暂停和未结算的任务。恢复工具在 `Journal.recovery()` 的独占事务中同时处理日志和所选任务，不会发送消息。 核对未送达后，仅原成员和原内容可以沿用旧随机号重试。不要手动删除活动票据。
 
 引擎提交已完成文件和回执时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
 

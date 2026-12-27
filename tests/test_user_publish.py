@@ -1,0 +1,436 @@
+"""Two-phase publication through the SDK and a separately restartable peer."""
+
+import asyncio
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from test_journal import Attempt, member, payload
+from tmd_grammers import Journal, SendUnknown, UserClient, UserError
+from tmd_grammers.reconcile import inspect_delivery
+
+
+def upload(mid=9):
+    item = dict(member(mid), file={"path": "clip.mp4", "sha256": "a" * 64})
+    return dict(payload(), mode="upload", members=[item])
+
+
+class PublishTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.path = self.root / "journal.db"
+        self.journal = Journal(self.path)
+        self.addCleanup(self.journal.close)
+        self.journal.bind(41, "a" * 64)
+        self.db = self.journal.db
+        self.attempt = Attempt(self.journal)
+
+    def peer(self, mode="normal"):
+        client = UserClient(self.root, user_id=41)
+        client._command = (
+            sys.executable,
+            str(Path(__file__).with_name("user_pipe.py")),
+            mode,
+            str(self.root),
+        )
+        self.addAsyncCleanup(client.close)
+        return client
+
+    def calls(self, op):
+        return (self.root / "synthetic.log").read_text().splitlines().count(op)
+
+    def check_idle(self):
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+        self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        for table in ("publish_attempts", "publish_acks"):
+            self.assertEqual(self.db.execute(f"SELECT * FROM {table}").fetchall(), [])
+
+    async def test_lost_terminal_and_preflight_responses_recover_without_debit(self):
+        for mid, mode, error in (
+            (8, "exit_prepared", "send_not_sent"),
+            (9, "exit_preflight", "send_not_sent"),
+            (10, "exit_rejected", "send_rejected"),
+            (11, "exit_result", None),
+        ):
+            with self.subTest(mode=mode):
+                peer = self.peer(mode)
+                n = self.calls("send") if mid > 8 else 0
+                request = peer.deliver(
+                    self.journal, **upload(mid), cleanup=True, attempt=self.attempt
+                )
+                if error:
+                    with self.assertRaisesRegex(UserError, error):
+                        await request
+                else:
+                    data = await request
+                    self.assertEqual(data["ids"], [47])
+                    self.assertEqual(data["retained"], [mid])
+                self.assertEqual(self.calls("cleanup"), 0)
+                self.assertEqual(self.calls("send"), n + (mode != "exit_prepared"))
+                self.assertEqual(self.attempt.count, 0)
+                self.check_idle()
+                await peer.close()
+
+    async def test_delayed_ack_never_replays_or_deletes(self):
+        peer = self.peer("exit_ack")
+        result = await peer.deliver(self.journal, **upload(), attempt=self.attempt, cleanup=True)
+        self.assertEqual(result["ids"], [47])
+        self.assertEqual(result["retained"], [9])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM publish_acks").fetchone(), (1,))
+        await peer.close()
+        fresh = self.peer()
+        for _ in range(2):
+            await fresh.recover_tickets(self.journal)
+        replay = await fresh.deliver(self.journal, **upload(), retry=True, cleanup=True)
+        self.assertTrue(replay["duplicate"])
+        self.assertEqual(self.calls("send"), 1)
+        self.assertEqual(self.calls("cleanup"), 0)
+        self.check_idle()
+
+    async def test_linked_missing_or_mismatched_record_is_never_assumed_unsent(self):
+        for mid, mode in ((1, "wrong_ticket"), (2, "missing_record")):
+            with self.subTest(mode=mode):
+                peer = self.peer(mode)
+                with self.assertRaisesRegex(UserError, "send_review"):
+                    await peer.deliver(
+                        self.journal, **upload(mid), cleanup=True, attempt=self.attempt
+                    )
+                entry = inspect_delivery(self.db, 41, 41, 93, mid)
+                self.assertTrue(entry["active"] and entry["conflict"])
+                with self.assertRaises(UserError):
+                    self.journal.reconcile(entry["operation"], verified_absent=True)
+                with self.assertRaisesRegex(UserError, "send_review"):
+                    await peer.deliver(self.journal, **upload(mid), retry=True, cleanup=True)
+                self.assertEqual(self.calls("send"), mid)
+                self.assertEqual(self.calls("cleanup"), 0)
+                self.assertEqual(self.attempt.count, 0)
+                await peer.close()
+        unrelated = await self.peer().deliver(self.journal, **upload(3))
+        self.assertEqual(unrelated["ids"], [47])
+        self.assertEqual(
+            self.journal.member_states(41, 93, [1, 2, 3]),
+            {1: "confirmed", 2: "review", 3: "confirmed"},
+        )
+
+    async def test_unknown_is_sticky_across_rejection_and_never_authorizes_cleanup(self):
+        first = self.peer("error_send_unknown")
+        with self.assertRaises(SendUnknown):
+            await first.deliver(self.journal, **upload(), attempt=self.attempt)
+        stored = self.db.execute("SELECT random_id FROM members").fetchone()
+        await first.close()
+        for mode in ("refused", "error_flood_wait", "error_send_not_sent"):
+            peer = self.peer(mode)
+            with self.assertRaises(UserError):
+                await peer.deliver(
+                    self.journal, **upload(), retry=True, cleanup=True, attempt=self.attempt
+                )
+            self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "unknown"})
+            self.assertEqual(self.attempt.count, 1)
+            await peer.close()
+        data = await self.peer().deliver(
+            self.journal, **upload(), retry=True, cleanup=True, attempt=self.attempt
+        )
+        self.assertEqual(data["retained"], [9])
+        self.assertEqual(self.calls("cleanup"), 0)
+        self.assertEqual(self.db.execute("SELECT random_id FROM members").fetchone(), stored)
+        self.assertEqual(self.attempt.count, 1)
+        self.check_idle()
+
+    async def test_unknown_content_or_selection_change_freezes_only_affected_send(self):
+        peer = self.peer("error_send_unknown")
+        changes = [
+            {"text": "edited"},
+            {"entities": [{"type": "bold", "offset": 0, "length": 1}]},
+            {"media_id": "document:89"},
+            {"size": 43},
+            {"edit_date": 11},
+            {"file": {"path": "clip.mp4", "sha256": "b" * 64}},
+            {"file": {"path": "other.mp4", "sha256": "a" * 64}},
+            {"group_id": "33"},
+            {"mode": "forward"},
+            {"source_topic": 2},
+            {"random": True},
+        ]
+        for mid, change in enumerate(changes, 1):
+            with self.subTest(change=list(change)):
+                job = upload(mid)
+                with self.assertRaises(SendUnknown):
+                    await peer.deliver(self.journal, **job, cleanup=True)
+                if "mode" in change or "source_topic" in change:
+                    job.update(change)
+                elif "random" in change:
+                    self.db.execute("UPDATE members SET random_id='1' WHERE source_id=?", (mid,))
+                else:
+                    job["members"][0].update(change)
+                with self.assertRaisesRegex(UserError, "send_review"):
+                    await peer.deliver(self.journal, **job, retry=True, cleanup=True)
+                self.assertEqual(self.journal.member_states(41, 93, [mid]), {mid: "review"})
+                self.assertEqual(self.calls("send_prepare"), mid)
+                self.assertEqual(self.calls("send"), mid)
+                self.assertEqual(self.calls("cleanup"), 0)
+        self.check_idle()
+
+    async def test_unknown_cutoff_survives_a_new_task_and_manual_confirmation(self):
+        peer = self.peer("error_random_id_duplicate")
+        for risk in range(1, 4):
+            with self.assertRaises(SendUnknown):
+                await peer.deliver(self.journal, **upload(), retry=True, attempt=self.attempt)
+            self.assertEqual(self.attempt.count, risk)
+        with self.assertRaisesRegex(UserError, "send_review"):
+            await peer.deliver(self.journal, **upload(), retry=True)
+        row = inspect_delivery(self.db, 41, 41, 93, 9)
+        self.assertTrue(row["review"])
+        self.journal.reconcile(row["operation"], confirmed=[47])
+        self.assertTrue(
+            (await peer.deliver(self.journal, **upload(), retry=True, cleanup=True))["duplicate"]
+        )
+        self.assertEqual(self.calls("send"), 3)
+        self.assertEqual(self.calls("cleanup"), 0)
+        self.check_idle()
+
+    async def test_corrupt_journal_binding_blocks_settlement_until_repaired(self):
+        peer = self.peer()
+        original = peer._call
+
+        async def corrupt(request, **options):
+            result = await original(request, **options)
+            if request["op"] == "send":
+                self.db.execute("UPDATE deliveries SET fingerprint='tampered'")
+            return result
+
+        with patch.object(peer, "_call", corrupt), self.assertRaisesRegex(UserError, "send_review"):
+            await peer.deliver(self.journal, **upload(), cleanup=True)
+        self.assertEqual(self.calls("send_ack"), 0)
+        self.assertEqual(self.calls("cleanup"), 0)
+        self.assertEqual(self.calls("send"), 1)
+        self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "review"})
+
+    async def test_rollback_unknown_settlement_then_collect_twice(self):
+        peer = self.peer("error_timeout")
+        db = self.db
+        db.execute(
+            "CREATE TRIGGER fail BEFORE INSERT ON publish_acks BEGIN SELECT RAISE(ABORT, 'disk'); END"
+        )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "disk"):
+            await peer.deliver(self.journal, **upload(), attempt=self.attempt)
+        self.assertEqual(self.attempt.count, 0)
+        self.assertEqual(self.calls("send_ack"), 0)
+        self.assertEqual(
+            self.db.execute("SELECT phase FROM publish_attempts").fetchone(), ("linked",)
+        )
+        db.execute("DROP TRIGGER fail")
+        await asyncio.gather(*(peer.recover_tickets(self.journal) for _ in range(3)))
+        self.assertEqual(self.attempt.count, 1)
+        self.assertEqual(self.calls("send_ack"), 1)
+        self.assertEqual(self.calls("send"), 1)
+        self.check_idle()
+
+    async def test_upgrade_freezes_unproven_history_without_clearing_counts(self):
+        for mid, state in enumerate(("pending", "unknown", "ready", "rejected"), 1):
+            key, _, _ = self.journal.begin(upload(mid))
+            self.db.execute("UPDATE deliveries SET state=? WHERE operation=?", (state, key))
+            self.assertTrue(inspect_delivery(self.db, 41, 41, 93, mid)["review"])
+        self.db.execute("INSERT INTO withdrawn VALUES('41','93',1,0,5,'17')")
+        self.journal.close()
+        peer = self.peer()
+        with closing(Journal(self.path)) as fresh:
+            fresh.bind(41, "a" * 64)
+            self.assertEqual(
+                fresh.member_states(41, 93, range(1, 6)), dict.fromkeys(range(1, 6), "review")
+            )
+            for mid in range(1, 6):
+                with self.assertRaisesRegex(UserError, "send_review"):
+                    await peer.deliver(fresh, **upload(mid), retry=True)
+        self.assertEqual(self.calls("send_prepare"), 0)
+
+    async def test_no_message_content_in_durable_tables_or_ticket_file(self):
+        peer = self.peer("wrong_ticket")
+        with self.assertRaisesRegex(UserError, "send_review"):
+            await peer.deliver(self.journal, **upload())
+        (ticket,) = self.db.execute("SELECT ticket FROM publish_attempts").fetchone()
+        for material in (
+            json.dumps(json.loads((self.root / ticket).read_text())),
+            "\n".join(self.db.iterdump()),
+        ):
+            self.assertNotIn("fixture-secret-body", material)
+            self.assertNotIn("clip.mp4", material)
+
+    async def test_verified_absence_never_detaches_a_random_id_from_its_content(self):
+        first = self.peer("error_send_unknown")
+        for mid in (8, 9):
+            with self.assertRaises(SendUnknown):
+                await first.deliver(self.journal, **upload(mid))
+            key = inspect_delivery(self.db, 41, 41, 93, mid)["operation"]
+            self.journal.reconcile(key, verified_absent=True)
+        old = self.db.execute("SELECT random_id FROM members ORDER BY source_id").fetchall()
+        peer = self.peer()
+        edited = upload(8)
+        edited["members"][0]["text"] = "revised"
+        with self.assertRaisesRegex(UserError, "send_review"):
+            await peer.deliver(self.journal, **edited, retry=True, cleanup=True)
+        data = await peer.deliver(self.journal, **upload(9), retry=True, cleanup=True)
+        self.assertEqual(data["retained"], [9])
+        self.assertEqual(self.calls("send"), 3)
+        self.assertEqual(self.calls("cleanup"), 0)
+        self.assertEqual(
+            self.db.execute("SELECT random_id FROM members ORDER BY source_id").fetchall(), old
+        )
+        self.check_idle()
+
+    async def test_only_a_persisted_final_unauthorized_rejection_is_free(self):
+        for mid, prior in ((8, 0), (9, 1)):
+            if prior:
+                unknown = self.peer("error_timeout")
+                with self.assertRaises(SendUnknown):
+                    await unknown.deliver(self.journal, **upload(mid), attempt=self.attempt)
+                await unknown.close()
+            fatal = self.peer("error_unauthorized")
+            with self.assertRaisesRegex(UserError, "send_review"):
+                await fatal.deliver(self.journal, **upload(mid), retry=True, attempt=self.attempt)
+            self.assertEqual(self.attempt.count, prior)
+            await fatal.close()
+            fresh = self.peer()
+            await fresh.recover_tickets(self.journal)
+            await fresh.recover_tickets(self.journal)
+            self.assertEqual(self.attempt.count, prior)
+            self.assertEqual(
+                self.journal.member_states(41, 93, [mid]), {mid: "unknown" if prior else "rejected"}
+            )
+            self.check_idle()
+            await fresh.close()
+
+    async def test_untracked_recovery_protects_only_the_affected_route(self):
+        with self.assertRaisesRegex(RuntimeError, "recovery_transaction_required"):
+            self.journal.retain_untracked(41, 93, [9])
+        with self.journal.recovery():
+            self.journal.retain_untracked(41, 93, [9])
+        first = self.peer("refused")
+        with self.assertRaisesRegex(UserError, "send_rejected"):
+            await first.deliver(self.journal, **upload(), retry=True, cleanup=True)
+        await first.close()
+        self.journal.close()
+        with closing(Journal(self.path)) as j:
+            j.bind(41, "a" * 64)
+            peer = self.peer()
+            held = await peer.deliver(j, **upload(), retry=True, cleanup=True)
+            self.assertEqual(held["retained"], [9])
+            self.assertEqual(self.calls("cleanup"), 0)
+            free = await peer.deliver(j, **dict(upload(), target="94"), cleanup=True)
+            self.assertEqual(free["retained"], [])
+            self.assertEqual(self.calls("cleanup"), 1)
+
+
+class RecoveryGuardsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_first_app_binding_preserves_only_intact_offline_decisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.db"
+            with closing(Journal(path)) as legacy:
+                legacy.bind(41)
+                for i in (8, 9):
+                    key, _, _ = legacy.begin(upload(i))
+                    legacy.finish(key)
+                    legacy.reconcile(key, verified_absent=True)
+                legacy.db.execute("UPDATE members SET random_id='1' WHERE source_id=9")
+            with closing(Journal(path)) as j:
+                j.bind(41, "a" * 64)
+                user = UserClient(tmp, user_id=41)
+                user._command = (
+                    sys.executable,
+                    str(Path(__file__).with_name("user_pipe.py")),
+                    "normal",
+                    tmp,
+                )
+                async with user:
+                    with self.assertRaisesRegex(UserError, "send_review"):
+                        await user.deliver(j, **upload(9), retry=True)
+                    self.assertEqual((await user.deliver(j, **upload(8), retry=True))["ids"], [47])
+                    self.assertEqual(
+                        (Path(tmp) / "synthetic.log").read_text().splitlines().count("send"), 1
+                    )
+
+    async def test_grouped_single_is_not_a_standalone_retry(self):
+        with tempfile.TemporaryDirectory() as tmp, closing(Journal(Path(tmp) / "j")) as j:
+            j.bind(41)
+            client = UserClient(tmp, user_id=41)
+            client._command = (
+                sys.executable,
+                str(Path(__file__).with_name("user_pipe.py")),
+                "error_timeout",
+                tmp,
+            )
+            async with client:
+                job = dict(payload(), members=[member(8, "77")])
+                with self.assertRaises(SendUnknown):
+                    await client.deliver(j, **job)
+                self.assertEqual(j.member_states(41, 93, [8]), {8: "review"})
+                with self.assertRaisesRegex(UserError, "send_review"):
+                    await client.deliver(j, **job, retry=True)
+                self.assertEqual(
+                    (Path(tmp) / "synthetic.log").read_text().splitlines().count("send"), 1
+                )
+
+    async def test_forward_requires_the_same_source_proof_even_when_timestamps_match(self):
+        with tempfile.TemporaryDirectory() as tmp, closing(Journal(Path(tmp) / "j")) as j:
+            j.bind(41)
+            client = UserClient(tmp, user_id=41)
+            client._command = (
+                sys.executable,
+                str(Path(__file__).with_name("user_pipe.py")),
+                "error_timeout",
+                tmp,
+            )
+            async with client:
+                job = dict(payload(), mode="forward")
+                item = job["members"][0]
+                item.update(text="", edit_date=1700000000, source_digest="c" * 64)
+                for _ in range(2):
+                    with self.assertRaises(SendUnknown):
+                        await client.deliver(j, **job, retry=True)
+                item["source_digest"] = "d" * 64
+                with self.assertRaisesRegex(UserError, "send_review"):
+                    await client.deliver(j, **job, retry=True)
+                self.assertEqual(
+                    (Path(tmp) / "synthetic.log").read_text().splitlines().count("send"), 2
+                )
+                item.update(message_id=10, source_digest=None)
+                with self.assertRaises(SendUnknown):
+                    await client.deliver(j, **job)
+                self.assertEqual(j.member_states(41, 93, [9, 10]), {9: "review", 10: "review"})
+
+    async def test_first_send_binds_before_an_interrupted_ticket_can_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.db"
+            peer = str(Path(__file__).with_name("user_pipe.py"))
+            client = UserClient(tmp, user_id=41)
+            client._command = (sys.executable, peer, "error_timeout", tmp)
+            with closing(Journal(path)) as journal:
+                journal.bind(41)
+                journal.db.execute(
+                    "CREATE TRIGGER abort BEFORE INSERT ON publish_acks "
+                    "BEGIN SELECT RAISE(ABORT, 'disk'); END"
+                )
+                async with client:
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        await client.deliver(journal, **upload())
+                journal.db.execute("DROP TRIGGER abort")
+                self.assertEqual(journal.binding, "a" * 64)
+            with closing(Journal(path)) as restored:
+                with self.assertRaisesRegex(UserError, "account_mismatch"):
+                    restored.bind(41, "b" * 64)
+                restored.bind(41, "a" * 64)
+                other = UserClient(tmp, user_id=41)
+                other._command = (sys.executable, peer, "normal", tmp)
+                async with other:
+                    await other.recover_tickets(restored)
+                    await other.recover_tickets(restored)
+                self.assertEqual(restored.member_states(41, 93, [9]), {9: "unknown"})
+                self.assertEqual(restored.db.execute("SELECT risks FROM publish_history").fetchall(), [(1,)])
+                self.assertEqual((Path(tmp) / "synthetic.log").read_text().splitlines().count("send"), 1)

@@ -30,12 +30,24 @@ def inspect_delivery(db, account, source, target, message, *, topic=None, reply=
         f"SELECT d.operation,d.state,d.reason {_ON_ROUTE}", _on_route(route, message)
     ).fetchall()
     parked = db.execute(
-        "SELECT 1 FROM withdrawn WHERE source=? AND target=? "
+        "SELECT random_id FROM withdrawn WHERE source=? AND target=? "
         "AND (topic=? OR (topic=1 AND ?=0)) AND reply=? AND source_id=?",
         (str(source), str(target), topic or 0, topic or 0, reply or 0, message),
     ).fetchone()
+    def recorded(table, column, value):
+        # Offline inspection must also work before the first schema upgrade.
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone() and db.execute(
+            f"SELECT 1 FROM {table} WHERE {column}=?", (value,)
+        ).fetchone()
+
+    flags = {}
     if not matches:
+        if parked and not recorded("publish_parked", "random_id", parked[0]):
+            flags["review"] = True
         return {
+            **flags,
             "operation": None,
             "members": [message],
             "state": "withdrawn" if parked else "untracked",
@@ -43,6 +55,18 @@ def inspect_delivery(db, account, source, target, message, *, topic=None, reply=
             "conflict": bool(parked),
         }
     key, state, reason = matches[0]
+    if state == "publishing" or recorded("publish_attempts", "operation", key):
+        state = "pending"
+        flags["active"] = True
+    elif state in ("uncertain", "review", "unknown"):
+        if state != "uncertain" or not recorded("publish_history", "operation", key):
+            flags["review"] = True
+        state = "unknown"
+    elif state == "pending" or (
+        state in ("ready", "rejected") and reason != "manually_verified_absent"
+        and not recorded("publish_history", "operation", key)
+    ):
+        flags["review"] = True
     rows = db.execute(
         "SELECT source_id,remote_id FROM members WHERE operation=? ORDER BY position",
         (key,),
@@ -51,12 +75,14 @@ def inspect_delivery(db, account, source, target, message, *, topic=None, reply=
         "SELECT 1 FROM receipt_evidence WHERE operation=? LIMIT 1", (key,)
     ).fetchone()
     return {
+        **flags,
         "operation": key,
         "members": [mid for mid, _ in rows],
         "state": state,
         "reason": reason,
         "conflict": bool(
             parked
+            or flags.get("active")
             or len(matches) != 1
             or evidence
             or reason == "malformed"

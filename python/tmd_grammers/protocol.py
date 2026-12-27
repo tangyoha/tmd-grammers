@@ -24,6 +24,7 @@ CAPS = frozenset(
         "cancel",
         "status",
         "send",
+        "publish_ticket",
         "cleanup",
     )
 )
@@ -131,6 +132,7 @@ class Connection:
         self.reader = None
         self.pending = {}
         self.serial = 0
+        self.publish_serial = 0
         self.lock = asyncio.Lock()
         self.broken = None
         self.closing = False

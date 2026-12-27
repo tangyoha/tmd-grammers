@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .client import DownloadCancelled, DownloadResult, _EXECUTABLE
+from .publish import publish, recover
 from .protocol import Connection, PipeLost, SendUnknown, UserError, decimal
 
 _FATAL = frozenset(
@@ -43,70 +44,6 @@ _FATAL = frozenset(
         "write_cooldown",
     )
 )
-
-_SEND_REJECTIONS = frozenset(
-    (
-        "invalid_delivery",
-        "invalid_upload_size",
-        "no_message",
-        # Direct preflight errors from Account::fresh and send_inner.
-        # The final RPC maps its own errors through delivery_error().
-        "wrong_message",
-        "wrong_peer",
-        "unsupported_peer",
-        "invalid_peer",
-        "invalid_id",
-        "invalid_username",
-        "no_channel",
-        "channel_private",
-        "channel_invalid",
-        "message_ids_empty",
-        "message_id_invalid",
-        # Metadata checks and upload staging can return these directly.
-        # A generic 400 from the final send would be send_unknown instead.
-        "rpc_forbidden",
-        "rpc_bad_request",
-        "invalid_album",
-        "invalid_topic",
-        "invalid_entity",
-        "source_changed",
-        "media_changed",
-        "text_forbidden",
-        "media_forbidden",
-        "content_protected",
-        "write_forbidden",
-        "caption_too_long",
-        "text_too_long",
-        "send_rejected",
-        "upload_rejected",
-        # Local output and digest validation happen before upload/publication.
-        "missing_receipt",
-        "missing_file",
-        "random",  # Upload file ID could not be generated.
-        "invalid_queue_hash",
-        "read_queue_hash",
-        "read_result",
-        "unknown_size",
-        "invalid_job",
-        "invalid_media",
-        "unsafe_root",
-        "sha256_mismatch",
-        "size_mismatch",
-        "unsupported_media",
-        "unsupported_message",
-        "empty_text",
-        "request_too_large",
-        "missing_output",
-        "unsafe_file",
-        "unsafe_path",
-        "invalid_request",
-        "invalid_mention",
-        "no_media",
-        "upload_unconfirmed",
-        "read_upload",
-    )
-)
-
 
 def checked_proxy(proxy):
     """Validate the structured route before handing it to a subprocess."""
@@ -278,7 +215,7 @@ def _topic_page(data, ids, cursor):
 class UserClient:
     """Create in the application loop. Startup never asks for a second login."""
 
-    atomic_delivery_attempts = True
+    durable_publish_tickets = True
 
     def __init__(
         self,
@@ -916,6 +853,11 @@ class UserClient:
                     result["reused_bytes"],
                 )
 
+    async def recover_tickets(self, journal):
+        """Settle durable receipts before an application scans its pending tasks."""
+        async with self._writes:
+            await recover(self, journal)
+
     async def deliver(
         self,
         journal,
@@ -933,15 +875,12 @@ class UserClient:
         retry=False,
         attempt=None,
     ):
-        """Persist before dispatch. An ambiguous write is never repeated automatically.
+        """Stage without charging. Retry only an exact, unresolved single send.
 
-        retry=True lets the caller send members without a receipt again, under
-        their first random IDs. The caller limits how often it does so.
-
-        If provided, attempt.reserve(db) and attempt.refund(db) run synchronously
-        in the journal transactions for this send. Neither may commit or roll
-        back. reserve may return a zero-argument callback to mark the commit
-        in memory immediately before writing the frame.
+        A task's synchronous attempt.stage(db, ticket) links its members to this
+        ticket. Returning True requires a journal.ticket_handler(db, ticket,
+        unknown_ids) for durable settlement, including recovery after restart.
+        attempt.settled(unknown_ids) runs only after that transaction commits.
         """
         source = str(decimal(peer(source)))
         target = str(decimal(peer(target)))
@@ -964,81 +903,22 @@ class UserClient:
             reply=reply,
         )
         async with self._writes:
-            connection = await self._get()
-
-            def check():
-                if self._closed.is_set() or self._connection is not connection:
-                    raise UserError("send_not_sent")
-                if (
-                    journal.account != int(self.identity["id"])
-                    or journal.binding not in (None, self.binding)
-                    or (connection is not None and connection.binding != self.binding)
-                ):
-                    raise UserError("account_mismatch")
-                if cancelled and cancelled():
-                    raise DownloadCancelled("cancelled")
-
-            check()
-            key = body = ids = on_commit = None
-            submitted = False
-
-            def prepare(encode_request):
-                nonlocal key, body, ids, on_commit
-                with journal.transaction():
-                    check()
-                    key, body, ids = journal._begin(payload, retry=retry)
-                    if body is None:
-                        return None
-                    # The source scope guards the RPC, not the stored intent.
-                    if source_topic is not None:
-                        body["source_scope"] = {"id": source_topic, "forum": True}
-                    frame = encode_request({"op": "send", "args": body})
-                    if attempt is not None:
-                        on_commit = attempt.reserve(journal.db)
-                    return frame
-
-            def dispatch():
-                nonlocal submitted
-                submitted = True
-                if on_commit is not None:
-                    on_commit()
-
-            try:
-                receipt = await self._call(
-                    {"op": "send"},
-                    write=True,
-                    prepare=prepare,
-                    before_write=dispatch,
-                    timeout=None,
-                    cancelled=cancelled,
-                    progress=progress,
-                )
-            except BaseException as exc:
-                if not submitted:
-                    raise
-                code = str(exc) if isinstance(exc, UserError) else None
-                retryable = code in ("flood_wait", "send_not_sent", "send_cancelled")
-                rejected = code in _SEND_REJECTIONS
-                journal.finish(
-                    key, rejected=rejected, retryable=retryable, attempt=attempt
-                )
-                if code == "send_cancelled":
-                    raise DownloadCancelled("cancelled") from None
-                if not (retryable or rejected) and isinstance(exc, Exception):
-                    raise SendUnknown("send_unknown") from None
-                raise
-            if body is not None:
-                ids = receipt.get("ids") if isinstance(receipt, dict) else None
-                if (
-                    journal.finish(key, ids if isinstance(ids, list) else [])
-                    != "confirmed"
-                ):
-                    raise SendUnknown("send_unknown")
+            key, ids, duplicate, writer = await publish(
+                self, journal, payload, source_topic, retry, attempt, cancelled, progress
+            )
             retained = []
-            if cleanup is True and mode == "upload" and not (cancelled and cancelled()):
-                relocated = body is None and not journal.matches_original(key, payload)
+            if cleanup is True and mode == "upload":
+                def guard():
+                    if (
+                        writer is None or self._connection is not writer
+                        or self._closed.is_set() or (cancelled and cancelled())
+                        or not journal.matches_original(key, payload) or journal._retained(key)
+                    ):
+                        raise UserError("cleanup_cancelled")
+
+                original = writer is not None and not journal._retained(key)
                 for m in payload["members"]:
-                    if relocated:
+                    if not original or (cancelled and cancelled()):
                         retained.append(m["message_id"])
                         continue
                     try:
@@ -1055,6 +935,7 @@ class UserClient:
                                 "args": {"item": item, "sha256": m["file"]["sha256"]},
                             },
                             write=True,
+                            before_write=guard,
                             timeout=None,
                         )
                         if ack is not True:
@@ -1062,5 +943,5 @@ class UserClient:
                     except (UserError, DownloadCancelled, OSError):
                         retained.append(m["message_id"])
             return dict(
-                operation_id=key, ids=ids, duplicate=body is None, retained=retained
+                operation_id=key, ids=ids, duplicate=duplicate, retained=retained
             )

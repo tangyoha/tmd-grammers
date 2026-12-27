@@ -63,23 +63,30 @@ class RecoveryTest(unittest.TestCase):
 
     def test_withdrawn_member_is_not_an_orphan(self):
         one = dict(self.payload, members=self.payload["members"][:1])
-        self.journal.begin(one, retry=True)
+        self.journal.reconcile(self.key, verified_absent=True)
+        with self.assertRaisesRegex(UserError, "send_review"):
+            self.journal.begin(one, retry=True)
+        self.journal.begin(self.payload)
+        self.journal.finish(self.key, [5008, 5009])
+        # Simulate an unselected member parked by the earlier SDK.
+        self.db.execute("INSERT INTO withdrawn VALUES('-40','-93',0,0,19,'77')")
+        self.assertTrue(inspect_delivery(self.db, 41, -40, -93, 19)["review"])
         self.assertEqual(
-            inspect_delivery(self.db, 41, -40, -93, 9)["state"], "withdrawn"
+            inspect_delivery(self.db, 41, -40, -93, 19)["state"], "withdrawn"
         )
-        self.assertTrue(inspect_delivery(self.db, 41, -40, -93, 9)["conflict"])
+        self.assertTrue(inspect_delivery(self.db, 41, -40, -93, 19)["conflict"])
 
     def test_malformed_evidence_survives_unknown_retries_and_crashes(self):
+        self.journal.reconcile(self.key, verified_absent=True)
         self.journal.begin(self.payload, retry=True)
         self.journal.finish(self.key, [5008])
         original = self.journal._members(self.key)
-        for result in ({}, {"retryable": True}, {"rejected": True}):
-            self.journal.begin(self.payload, retry=True)
-            self.journal.finish(self.key, **result)
+        for replacement in (self.payload, dict(self.payload, mode="forward")):
+            with self.assertRaisesRegex(UserError, "send_review"):
+                self.journal.begin(replacement, retry=True)
             self.assertEqual(self.journal._members(self.key), original)
             self.assertEqual(next(self.journal.unresolved())["evidence_ids"], [5008])
             self.assertTrue(inspect_delivery(self.db, 41, -40, -93, 8)["conflict"])
-        self.journal.begin(self.payload, retry=True)
         self.journal.close()
         current = Journal(self.path)
         self.addCleanup(current.close)
@@ -91,9 +98,11 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(current.begin(self.payload)[2], [5008, 5009])
 
     def test_empty_malformed_receipt_is_not_lost_on_reopen(self):
+        self.journal.reconcile(self.key, verified_absent=True)
         self.journal.begin(self.payload, retry=True)
         self.journal.finish(self.key, [])
-        self.journal.begin(self.payload, retry=True)
+        with self.assertRaisesRegex(UserError, "send_review"):
+            self.journal.begin(self.payload, retry=True)
         self.journal.close()
         current = Journal(self.path)
         self.addCleanup(current.close)
@@ -103,32 +112,31 @@ class RecoveryTest(unittest.TestCase):
         self.assertFalse(next(current.unresolved())["evidence_ids"])
 
     def test_ambiguous_album_must_not_lose_evidence_by_splitting(self):
+        self.journal.reconcile(self.key, verified_absent=True)
         self.journal.begin(self.payload, retry=True)
         self.journal.finish(self.key, [5008])
         original = self.journal._members(self.key)
         one = dict(self.payload, members=self.payload["members"][1:])
-        with self.assertRaisesRegex(UserError, "receipt_conflict"):
+        with self.assertRaisesRegex(UserError, "send_review"):
             self.journal.begin(one, retry=True)
         self.assertEqual(self.journal._members(self.key), original)
         self.assertEqual(next(self.journal.unresolved())["evidence_ids"], [5008])
         self.assertIsNone(self.db.execute("SELECT * FROM withdrawn").fetchone())
 
     def test_later_partial_confirmation_keeps_proof_with_the_remaining_member(self):
-        self.journal.begin(self.payload, retry=True)
-        self.journal.finish(self.key, [5008])
+        self.journal.reconcile(self.key, verified_absent=True)
         self.journal.begin(self.payload, retry=True)
         self.journal.finish(self.key, [5008, None])
         one = dict(self.payload, members=self.payload["members"][1:])
-        key, _, _ = self.journal.begin(one, retry=True)
-        self.journal.finish(key)
+        with self.assertRaisesRegex(UserError, "send_review"):
+            self.journal.begin(one, retry=True)
         self.assertEqual(
-            self.journal.member_states(-40, -93, [8, 9]), {8: "confirmed", 9: "unknown"}
+            self.journal.member_states(-40, -93, [8, 9]), {8: "confirmed", 9: "review"}
         )
-        self.assertEqual(next(self.journal.unresolved())["evidence_ids"], [5008])
         with self.assertRaisesRegex(UserError, "receipt_conflict"):
-            self.journal.reconcile(key, verified_absent=True)
-        self.journal.reconcile(key, confirmed=[5009])
-        self.assertEqual(self.journal.begin(one)[2], [5009])
+            self.journal.reconcile(self.key, verified_absent=True)
+        self.journal.reconcile(self.key, confirmed=[5008, 5009])
+        self.assertEqual(self.journal.begin(self.payload)[2], [5008, 5009])
 
     def test_cli_does_not_accept_abbreviated_decisions_or_initialize_a_wrong_file(self):
         self.journal.close()
