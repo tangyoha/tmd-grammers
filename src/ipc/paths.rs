@@ -12,7 +12,11 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
+pub(super) use unix::verify_dir;
+#[cfg(unix)]
 pub(super) use unix::{open_file, regular};
+#[cfg(windows)]
+pub(super) use windows::dir;
 #[cfg(windows)]
 pub(super) use windows::{open_file, regular};
 #[derive(Debug)]

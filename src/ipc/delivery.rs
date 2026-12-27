@@ -11,7 +11,6 @@ use std::{
     fs::File,
     time::{Duration, Instant},
 };
-use tdl_rust::user::delivery::Send;
 use tokio::io::AsyncReadExt;
 
 #[derive(Deserialize)]
@@ -44,39 +43,44 @@ impl Service<'_> {
     pub async fn send(
         &self,
         id: u64,
-        job: Send,
+        ticket: super::publish::Ticket,
         cancel: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<Value> {
         let mut last = None;
-        let sent = self
-            .user
-            .send(
-                &job,
-                cancel,
-                |member, local| {
-                    let item = Item {
-                        peer: job.source.clone(),
-                        message_id: member.message_id,
-                        media_id: member.media_id.clone().ok_or("no_media")?,
-                        size: member.size.ok_or("unknown_size")?,
-                        path: local.path.clone(),
-                    };
-                    self.root.local(self.user.id, &item, &local.sha256, false)
-                },
-                |message_id, bytes, total| {
-                    if bytes == total
-                        || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(400))
-                    {
-                        last = Some(Instant::now());
-                        self.out.progress(
-                            id,
-                            json!({"message_id":message_id,"bytes":bytes,"total":total}),
-                        );
-                    }
-                },
-            )
-            .await?;
-        Ok(json!(sent))
+        self.tickets
+            .execute(ticket, async |job, publication| {
+                self.user
+                    .send(
+                        job,
+                        publication,
+                        cancel,
+                        |member, local| {
+                            let item = Item {
+                                peer: job.source.clone(),
+                                message_id: member.message_id,
+                                media_id: member.media_id.clone().ok_or("no_media")?,
+                                size: member.size.ok_or("unknown_size")?,
+                                path: local.path.clone(),
+                            };
+                            self.root.local(self.user.id, &item, &local.sha256, false)
+                        },
+                        |message_id, bytes, total| {
+                            if bytes == total
+                                || last.is_none_or(|t: Instant| {
+                                    t.elapsed() >= Duration::from_millis(400)
+                                })
+                            {
+                                last = Some(Instant::now());
+                                self.out.progress(
+                                    id,
+                                    json!({"message_id":message_id,"bytes":bytes,"total":total}),
+                                );
+                            }
+                        },
+                    )
+                    .await
+            })
+            .await
     }
 
     // The app calls cleanup only after the entire remote receipt is durable.

@@ -27,6 +27,7 @@ pub const CAPS: &[&str] = &[
     "cancel",
     "status",
     "send",
+    "publish_ticket",
     "cleanup",
 ];
 
@@ -66,7 +67,10 @@ impl Hello {
         if self.epoch.len() != 32 || !self.epoch.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid_epoch");
         }
-        if self.require.iter().any(|s| !CAPS.contains(&s.as_str())) {
+        if self.require.iter().any(|s| !CAPS.contains(&s.as_str()))
+            || (self.require.iter().any(|s| s == "send")
+                && !self.require.iter().any(|s| s == "publish_ticket"))
+        {
             return Err("missing_capability");
         }
         if id <= 0
@@ -311,6 +315,10 @@ mod tests {
             api_id: Some(3),
             expected_binding: None,
         };
+        h.validate(12, 3).unwrap();
+        h.require.push("send".into());
+        assert_eq!(h.validate(12, 3), Err("missing_capability"));
+        h.require.push("publish_ticket".into());
         h.validate(12, 3).unwrap();
         assert_eq!(h.validate(13, 3), Err("account_mismatch"));
         assert_eq!(h.validate(12, 4), Err("account_mismatch"));

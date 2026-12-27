@@ -7,7 +7,7 @@ use unix::check_partial;
 #[cfg(unix)]
 pub use unix::publish_download;
 #[cfg(unix)]
-pub use unix::{publish_unix, unlink_unix};
+pub use unix::{publish_unix, replace_unix, unlink_unix};
 #[cfg(windows)]
 mod publish;
 use futures_util::{StreamExt, stream};

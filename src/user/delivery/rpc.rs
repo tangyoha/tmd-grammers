@@ -1,4 +1,4 @@
-use super::{Account, Dialog, Item, Send, Sent, e, t};
+use super::{Account, Dialog, Item, Publication, Send, Sent, e, t};
 use crate::{Result, connections::ControlError};
 use grammers_client::{
     InvocationError,
@@ -115,17 +115,17 @@ impl Account<'_> {
         req: &R,
         dest: &Dialog,
         randoms: &[i64],
-        started: &std::cell::Cell<bool>,
+        publication: &Publication<'_>,
     ) -> Result<Sent> {
         let updates = self
             .pool
-            .control_rpc(|| {
-                started.set(true);
-                self.client.invoke(req)
+            .publish_rpc(|| {
+                publication.arm()?;
+                Ok(self.client.invoke(req))
             })
             .await
             .map_err(|e| match e {
-                ControlError::Stopped(code) if !started.get() => code,
+                ControlError::Stopped(code) if !publication.started() => code,
                 _ => delivery_error(e),
             })?;
         Ok(receipts(dest.reference.id, randoms, updates))
@@ -138,7 +138,7 @@ impl Account<'_> {
         dest: &Dialog,
         ids: Vec<i32>,
         randoms: Vec<i64>,
-        started: &std::cell::Cell<bool>,
+        publication: &Publication<'_>,
     ) -> Result<Sent> {
         let request = rpc::ForwardMessages {
             silent: false,
@@ -164,7 +164,7 @@ impl Account<'_> {
             allow_paid_stars: None,
             suggested_post: None,
         };
-        self.deliver(&request, dest, &randoms, started).await
+        self.deliver(&request, dest, &randoms, publication).await
     }
 
     pub(super) async fn publish(
@@ -173,7 +173,7 @@ impl Account<'_> {
         dest: &Dialog,
         mut items: Vec<Item>,
         randoms: Vec<i64>,
-        started: &std::cell::Cell<bool>,
+        publication: &Publication<'_>,
     ) -> Result<Sent> {
         let peer = dest.reference.into();
         let reply_to = job.reply_to();
@@ -207,7 +207,7 @@ impl Account<'_> {
                 effect: None,
                 allow_paid_stars: None,
             };
-            return self.deliver(&request, dest, &randoms, started).await;
+            return self.deliver(&request, dest, &randoms, publication).await;
         }
         let Item {
             media,
@@ -239,7 +239,7 @@ impl Account<'_> {
                 allow_paid_stars: None,
                 suggested_post: None,
             };
-            self.deliver(&request, dest, &randoms, started).await
+            self.deliver(&request, dest, &randoms, publication).await
         } else {
             let request = rpc::SendMessage {
                 peer,
@@ -265,7 +265,7 @@ impl Account<'_> {
                 suggested_post: None,
                 rich_message: None,
             };
-            self.deliver(&request, dest, &randoms, started).await
+            self.deliver(&request, dest, &randoms, publication).await
         }
     }
 }

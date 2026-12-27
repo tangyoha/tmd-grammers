@@ -55,6 +55,25 @@ pub fn publish_unix(file: &File, from: &Path, to: &Path) -> crate::Result<()> {
     publish(file, from, to, false)
 }
 
+/// Replace only the verified existing entry under the profile's writer lock.
+pub fn replace_unix(file: &File, from: &Path, previous: &File, to: &Path) -> crate::Result<()> {
+    if from.parent() != to.parent() {
+        return Err("unsafe_path");
+    }
+    let dir = parent(from)?;
+    let a = name(from)?;
+    let b = name(to)?;
+    same(file, &dir, &a)?;
+    same(previous, &dir, &b)?;
+    let fd = dir.as_raw_fd();
+    // SAFETY: both names are single components relative to the held directory.
+    if unsafe { libc::renameat(fd, a.as_ptr(), fd, b.as_ptr()) } != 0 {
+        return Err("publish");
+    }
+    same(file, &dir, &b)?;
+    dir.sync_all().map_err(|_| "publish")
+}
+
 /// Allow the Linux hard-link fallback only for complete downloads and
 /// their checksums. Credential files retain the stricter rename contract.
 pub fn publish_download(file: &File, from: &Path, to: &Path) -> crate::Result<()> {
