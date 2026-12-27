@@ -208,7 +208,7 @@ for line in sys.stdin.buffer:
         active = None
     elif op == "send":
         if mode == "global_flood":
-            print(json.dumps(dict(ok=False, error="flood_wait")), flush=True)
+            print(json.dumps({"ok": False, "error": "flood_wait"}), flush=True)
             sys.exit(1)
         if mode.startswith("error_"):
             reply(number, mode.removeprefix("error_"), "error")

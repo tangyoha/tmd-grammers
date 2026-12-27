@@ -134,6 +134,10 @@ if __name__ == "__main__":
 python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
+应用可以给 `UserClient.deliver` 传入本次的 `attempt`。SDK 在取得管道写锁并成功编码后，在同一笔 SQLite 事务内登记投递和调用 `attempt.reserve(db)`。只在该请求明确未发或被拒时，才把状态和 `attempt.refund(db)` 一起提交。两个回调都应同步执行，使用传入的连接，不自行提交或等待网络。进程在提交后崩溃、管道断开或结果不明时保留这次记录。相册按成员保留已确认回执，显式重试沿用原随机号。
+
+`--confirmed` 按成员顺序登记核实过的目标消息 ID。`--verified-absent` 只修改投递日志，无法判断应用中哪条任务需要恢复。使用 TMD 3.0.3 时，请在停机后运行 `python -m module.recover_sends sessions/user-v2.db` 核对已达上限的任务。恢复工具在 `Journal.recovery()` 的独占事务中同时处理日志和所选任务，不会发送消息。
+
 引擎提交已完成文件和回执时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
 
 Linux 挂载不支持独占改名时，下载文件和回执可通过同目录硬链接独占创建。遇到冲突或链接数异常会停止提交。凭据存储不走此回退。

@@ -134,6 +134,10 @@ Stop the downloader before inspecting pending operations. Keep the original data
 python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
+Applications can pass a per-call `attempt` to `UserClient.deliver`. Under the pipe lock, successful encoding and `attempt.reserve(db)` share the intent transaction. The SDK commits a definite non-send or rejection with `attempt.refund(db)` only for the corresponding request. Both callbacks must use the provided connection synchronously without committing or waiting for I/O. A crash after commit, a broken pipe or an ambiguous result leaves the reservation in place. Album receipts apply per member and an explicit retry reuses its original random IDs.
+
+`--confirmed` records verified destination message IDs in member order. `--verified-absent` changes only the delivery journal. Multiple tasks may share the same operation. For TMD 3.0.3, stop the application and run `python -m module.recover_sends sessions/user-v2.db` to review tasks at their limit. This tool uses `Journal.recovery()` to commit a decision and the selected task's progress together without sending anything.
+
 The worker commits completed files and receipts without overwriting existing targets. It uses open handles on [Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info), `renameat2(RENAME_NOREPLACE)` on Linux and `renameatx_np(RENAME_EXCL)` on macOS. A path outside the download root, a file conflict or an unsupported filesystem stops the operation and preserves recovery state.
 
 On Linux, if exclusive rename is unsupported, download destinations and receipts may use exclusive hard-link creation in the same directory. A conflict or an unexpected link count stops publication. This fallback does not apply to credentials.

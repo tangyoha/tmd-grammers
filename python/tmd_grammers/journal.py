@@ -481,31 +481,48 @@ class Journal:
 
     def reconcile(self, key, *, confirmed=None, verified_absent=False):
         """Explicit offline reconciliation. Never sends, deletes or changes source cursors."""
+        with self.recovery() as decide:
+            decide(key, confirmed=confirmed, verified_absent=verified_absent)
+
+    @contextmanager
+    def recovery(self):
+        """Hold the application lease and commit a decision with caller-owned progress."""
         self._exclusive()
         with self.transaction():
-            row = self.db.execute(
-                "SELECT state,reason FROM deliveries WHERE operation=?", (key,)
+            yield self._reconcile
+
+    def _reconcile(self, key, *, confirmed=None, verified_absent=False, stalled_ready=False):
+        if not self._lease or not self.db.in_transaction:
+            raise RuntimeError("recovery_transaction_required")
+        row = self.db.execute(
+            "SELECT state,reason FROM deliveries WHERE operation=?", (key,)
+        ).fetchone()
+        if not row or (
+            row[0] not in ("unknown", "rejected")
+            and not (row[0] == "pending" and not self._bound)
+            # A previous app could stop after recording a definite non-send
+            # but before refunding its own counter. Only the app can check it.
+            and not (stalled_ready and not self._bound and verified_absent and row == ("ready", "ready"))
+        ):
+            raise UserError("invalid_delivery_state")
+        rows = self._members(key)
+        if (
+            verified_absent
+            and confirmed is None
+            and row[1] != "malformed"
+            and all(x[2] is None for x in rows)
+            and not self.db.execute(
+                "SELECT 1 FROM receipt_evidence WHERE operation=?", (key,)
             ).fetchone()
-            if not row or (
-                row[0] not in ("unknown", "rejected")
-                and not (row[0] == "pending" and not self._bound)
-            ):
-                raise UserError("invalid_delivery_state")
-            rows = self._members(key)
-            if (
-                verified_absent
-                and confirmed is None
-                and row[1] != "malformed"
-                and all(x[2] is None for x in rows)
-            ):
-                self._record(
-                    key, "ready", [None] * len(rows), "manually_verified_absent"
-                )
-            elif (
-                not verified_absent
-                and _valid_ids(confirmed, len(rows))
-                and None not in confirmed
-            ):
-                self._record(key, "confirmed", confirmed, "manual_confirmation")
-            else:
-                raise UserError("receipt_conflict")
+        ):
+            self._record(
+                key, "ready", [None] * len(rows), "manually_verified_absent"
+            )
+        elif (
+            not verified_absent
+            and _valid_ids(confirmed, len(rows))
+            and None not in confirmed
+        ):
+            self._record(key, "confirmed", confirmed, "manual_confirmation")
+        else:
+            raise UserError("receipt_conflict")

@@ -577,6 +577,7 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
                     self.journal, **payload(), source_topic=42, attempt=attempt
                 )
                 self.assertEqual(result["duplicate"], duplicate)
+        self.assertEqual(conn.serial, 1000)
         self.assertEqual(seen, ["committed", "write"])
         self.assertEqual(attempt.calls, [(1, "pending")])
         self.assertIs(UserClient.atomic_delivery_attempts, True)
@@ -586,9 +587,11 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         await client.start()
         attempt = Attempt(self.journal)
         with patch.object(self.journal, "finish") as finish:
-            with patch.object(client._connection, "pending", dict.fromkeys(range(16))):
-                with self.assertRaisesRegex(UserError, "^busy$"):
-                    await client.deliver(self.journal, **payload(), attempt=attempt)
+            with (
+                patch.object(client._connection, "pending", dict.fromkeys(range(16))),
+                self.assertRaisesRegex(UserError, "^busy$"),
+            ):
+                await client.deliver(self.journal, **payload(), attempt=attempt)
             large = payload()
             large["members"][0]["text"] = "a" * protocol.LIMIT
             with self.assertRaisesRegex(UserError, "^request_too_large$"):

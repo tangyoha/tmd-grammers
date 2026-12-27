@@ -1,10 +1,67 @@
 """Offline delivery reconciliation. Never starts Telegram or retries a write."""
+
 import argparse
 import json
 import sqlite3
 from pathlib import Path
-from .journal import Journal
+
+from .journal import _ON_ROUTE, Journal, _on_route
 from .protocol import UserError
+
+
+def inspect_delivery(db, account, source, target, message, *, topic=None, reply=None):
+    """Read a member's history without acquiring a lease or creating a journal.
+
+    Inspect again under Journal.recovery before making a decision. An absent
+    member alone is not enough: a split retry may have parked its random ID.
+    """
+    if db.execute("SELECT account FROM binding WHERE slot=1").fetchone() != (
+        str(account),
+    ):
+        return None
+    route = {
+        "source": str(source),
+        "target": str(target),
+        "topic": topic,
+        "reply": reply,
+    }
+    matches = db.execute(
+        f"SELECT d.operation,d.state,d.reason {_ON_ROUTE}", _on_route(route, message)
+    ).fetchall()
+    parked = db.execute(
+        "SELECT 1 FROM withdrawn WHERE source=? AND target=? "
+        "AND (topic=? OR (topic=1 AND ?=0)) AND reply=? AND source_id=?",
+        (str(source), str(target), topic or 0, topic or 0, reply or 0, message),
+    ).fetchone()
+    if not matches:
+        return {
+            "operation": None,
+            "members": [message],
+            "state": "withdrawn" if parked else "untracked",
+            "reason": None,
+            "conflict": bool(parked),
+        }
+    key, state, reason = matches[0]
+    rows = db.execute(
+        "SELECT source_id,remote_id FROM members WHERE operation=? ORDER BY position",
+        (key,),
+    ).fetchall()
+    evidence = db.execute(
+        "SELECT 1 FROM receipt_evidence WHERE operation=? LIMIT 1", (key,)
+    ).fetchone()
+    return {
+        "operation": key,
+        "members": [mid for mid, _ in rows],
+        "state": state,
+        "reason": reason,
+        "conflict": bool(
+            parked
+            or len(matches) != 1
+            or evidence
+            or reason == "malformed"
+            or any(remote is not None for _, remote in rows)
+        ),
+    }
 
 
 def main():

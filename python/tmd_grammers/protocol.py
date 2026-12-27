@@ -302,8 +302,7 @@ class Connection:
                 raise self.broken or PipeLost("closed")
             if len(self.pending) >= 16 and not priority:
                 raise UserError("busy")
-            self.serial += 1
-            number = self.serial
+            number = self.serial + 1
 
             def encode_request(message):
                 return encode(
@@ -318,6 +317,7 @@ class Connection:
                 data = prepare(encode_request)
                 if data is None:
                     return None
+            self.serial = number
             if before_write:
                 before_write()
             future = asyncio.get_running_loop().create_future()
