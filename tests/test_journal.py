@@ -626,7 +626,7 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             for defer, error in ((False, ValueError), (True, sqlite3.IntegrityError)):
                 with self.assertRaises(error):
                     await client.deliver(
-                        journal, **self.album(9), retry=True, attempt=attempt
+                        journal, **self.album(8, 9), retry=True, attempt=attempt
                     )
                 self.assertFalse(journal.db.in_transaction)
                 self.assertEqual(journal._members(key), original)
@@ -645,6 +645,10 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             ("error_send_not_sent", UserError, "ready", 1),
             ("error_send_cancelled", DownloadCancelled, "ready", 1),
             ("refused", UserError, "rejected", 1),
+            ("error_channel_private", UserError, "rejected", 1),
+            ("error_wrong_message", UserError, "rejected", 1),
+            ("error_invalid_queue_hash", UserError, "rejected", 1),
+            ("error_read_queue_hash", UserError, "rejected", 1),
             ("error_timeout", SendUnknown, "unknown", 2),
             ("error_random_id_duplicate", SendUnknown, "unknown", 3),
             ("global_flood", SendUnknown, "unknown", 4),
@@ -711,6 +715,51 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             ping.assert_awaited_once_with("ping")
         self.assertEqual(attempt.count, 1)
         self.assertEqual(next(self.journal.unresolved())["state"], "unknown")
+
+    async def test_cancelling_during_ping_cleanup_preserves_the_send_outcome(self):
+        client = self.client("normal")
+        await client.start()
+        attempt = Attempt(self.journal)
+
+        async def during_cleanup(mid, code):
+            final = asyncio.get_running_loop().create_future()
+
+            async def submit(request, progress, before_write, *, prepare):
+                prepare(lambda request: request)
+                before_write()
+                return 1, final, False
+
+            async def ping(op):
+                if code:
+                    final.set_exception(UserError(code))
+                else:
+                    final.set_result({"ids": [47]})
+                try:
+                    await asyncio.Future()
+                finally:
+                    task.cancel()
+
+            with (
+                patch("tmd_grammers.user.time") as clock,
+                patch.object(client._connection, "control", ping),
+                patch.object(client._connection, "submit", submit),
+            ):
+                clock.monotonic.side_effect = [0, 21, 22]
+                task = asyncio.create_task(
+                    client.deliver(self.journal, **self.album(mid), attempt=attempt)
+                )
+                if code:
+                    with self.assertRaisesRegex(UserError, "^flood_wait$"):
+                        await asyncio.wait_for(task, 5)
+                    self.assertEqual(attempt.count, 0)
+                else:
+                    self.assertEqual((await asyncio.wait_for(task, 5))["ids"], [47])
+
+        await during_cleanup(8, "flood_wait")
+        await during_cleanup(9, None)
+        self.assertEqual(
+            self.journal.member_states(41, 93, [8, 9]), {8: "ready", 9: "confirmed"}
+        )
 
     async def test_post_commit_error_is_not_a_worker_response(self):
         client = self.client("normal")

@@ -186,7 +186,9 @@ class Journal:
             if self._bound:
                 return
             self.db.execute(
-                "UPDATE deliveries SET state='unknown', reason='interrupted' WHERE state='pending'"
+                "UPDATE deliveries SET state='unknown', "
+                "reason=CASE WHEN reason='malformed' THEN reason ELSE 'interrupted' END "
+                "WHERE state='pending'"
             )
         self._bound = True
 
@@ -210,15 +212,26 @@ class Journal:
         so Telegram can still recognize a repeat of a request that did arrive.
         """
         operations = {
-            row[0]
+            row
             for message_id in source_ids
             for row in self.db.execute(
-                f"SELECT d.operation {_ON_ROUTE} AND d.state IN ('ready','unknown','rejected')",
+                f"SELECT d.operation,d.reason {_ON_ROUTE} AND d.state IN ('ready','unknown','rejected')",
                 _on_route(payload, message_id),
             )
         }
-        for key in operations:
+        malformed, evidence = False, set()
+        for key, reason in operations:
             open_members = [r[:2] for r in self._members(key) if r[2] is None]
+            previous = self.db.execute(
+                "SELECT remote_id FROM receipt_evidence WHERE operation=?", (key,)
+            ).fetchall()
+            if reason == "malformed" or previous:
+                # An unassigned receipt could belong to any open member. Do
+                # not split those members and strand the evidence on one side.
+                if any(mid not in source_ids for mid, _ in open_members):
+                    raise UserError("receipt_conflict")
+                malformed = True
+                evidence.update(record[0] for record in previous)
             self.db.executemany(
                 "INSERT OR IGNORE INTO withdrawn VALUES(?,?,?,?,?,?)",
                 ((*_place(payload), *member) for member in open_members),
@@ -233,6 +246,7 @@ class Journal:
                 )
             else:
                 self.db.execute("DELETE FROM deliveries WHERE operation=?", (key,))
+        return malformed, evidence
 
     def _random_id(self, payload, message_id):
         """Reuse the ID of a withdrawn request, once."""
@@ -301,8 +315,7 @@ class Journal:
         fingerprint = _digest(payload)
         upload = _upload_fingerprint(payload)
         now = int(time.time())
-        if retry:
-            self._withdraw(payload, source_ids)
+        malformed, evidence = self._withdraw(payload, source_ids) if retry else (False, ())
         row = self.db.execute(
             "SELECT fingerprint,state,reason FROM deliveries WHERE operation=?",
             (key,),
@@ -329,7 +342,7 @@ class Journal:
                 return key, None, ids
             if row[1] == "rejected":
                 raise UserError("send_rejected")
-            if row[1] != "ready":
+            if row[1] != "ready" or row[2] == "malformed":
                 raise SendUnknown("send_unknown")
             self.db.execute(
                 "UPDATE deliveries SET state='pending',reason=NULL,updated=? WHERE operation=?",
@@ -343,7 +356,7 @@ class Journal:
                 if overlap:
                     raise UserError("operation_payload_mismatch")
             self.db.execute(
-                "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',NULL,?)",
+                "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',?,?)",
                 (
                     key,
                     fingerprint,
@@ -352,9 +365,15 @@ class Journal:
                     payload["mode"],
                     payload.get("topic"),
                     payload.get("reply"),
+                    "malformed" if malformed else None,
                     now,
                 ),
             )
+            if evidence:
+                self.db.executemany(
+                    "INSERT INTO receipt_evidence VALUES(?,?)",
+                    ((key, remote) for remote in evidence),
+                )
             if upload:
                 self.db.execute(
                     "INSERT INTO upload_fingerprints VALUES(?,?)", (key, upload)
@@ -412,9 +431,10 @@ class Journal:
 
     def finish(self, key, ids=None, rejected=False, retryable=False, *, attempt=None):
         with self.transaction():
-            if self.db.execute(
-                "SELECT state FROM deliveries WHERE operation=?", (key,)
-            ).fetchone() != ("pending",):
+            row = self.db.execute(
+                "SELECT state,reason FROM deliveries WHERE operation=?", (key,)
+            ).fetchone()
+            if not row or row[0] != "pending":
                 raise UserError("invalid_delivery_state")
             count = len(self._members(key))
             malformed = ids is not None and not _valid_ids(ids, count)
@@ -442,12 +462,9 @@ class Journal:
                 state = "unknown"
             elif retryable and not any(ids):
                 state = "ready"
-            self._record(
-                key,
-                state,
-                ids,
-                "malformed" if malformed else None if state == "confirmed" else state,
-            )
+            # An unanswered retry cannot disprove an earlier malformed receipt.
+            reason = "malformed" if malformed or row[1] == "malformed" else state
+            self._record(key, state, ids, None if state == "confirmed" else reason)
             if attempt is not None and state in ("ready", "rejected"):
                 attempt.refund(self.db)
         return state

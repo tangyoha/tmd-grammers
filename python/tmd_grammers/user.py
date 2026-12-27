@@ -49,6 +49,17 @@ _SEND_REJECTIONS = frozenset(
         "invalid_delivery",
         "invalid_upload_size",
         "no_message",
+        # Direct preflight errors from Account::fresh and send_inner.
+        # The final RPC maps its own errors through delivery_error().
+        "wrong_message",
+        "wrong_peer",
+        "unsupported_peer",
+        "invalid_peer",
+        "channel_private",
+        "channel_invalid",
+        "message_ids_empty",
+        "message_id_invalid",
+        "rpc_forbidden",
         "invalid_album",
         "invalid_topic",
         "invalid_entity",
@@ -62,7 +73,15 @@ _SEND_REJECTIONS = frozenset(
         "text_too_long",
         "send_rejected",
         "upload_rejected",
+        # Local output and digest validation happen before upload/publication.
         "missing_receipt",
+        "invalid_queue_hash",
+        "read_queue_hash",
+        "read_result",
+        "unknown_size",
+        "invalid_job",
+        "invalid_media",
+        "unsafe_root",
         "sha256_mismatch",
         "size_mismatch",
         "unsupported_media",
@@ -517,7 +536,13 @@ class UserClient:
                 finally:
                     if health:
                         health.cancel()
-                        await asyncio.gather(health, return_exceptions=True)
+                        try:
+                            await asyncio.gather(health, return_exceptions=True)
+                        except asyncio.CancelledError:
+                            # Once a write has a terminal result, cancellation
+                            # during ping cleanup must not replace its receipt.
+                            if not write or not future.done():
+                                raise
             except PipeLost as exc:
                 if write:
                     if not dispatched:
