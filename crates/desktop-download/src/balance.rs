@@ -31,6 +31,8 @@ struct Session {
     outstanding: usize,
     limit: usize,
     good: u16,
+    // First answer of this session. A later reconnect does not reset it.
+    ready: Option<Instant>,
 }
 
 /// The owner removes a ticket before returning its capacity. When a slot is
@@ -92,6 +94,7 @@ impl Balance {
             outstanding: 0,
             limit: INITIAL,
             good: 0,
+            ready: None,
         });
     }
 
@@ -141,8 +144,11 @@ impl Balance {
         if self.in_flight() == 0 {
             self.idle_since = Some(now);
         }
-        if !success
-            || t.migrated
+        if !success {
+            return None;
+        }
+        let ready = *self.live[i].ready.get_or_insert(now);
+        if t.migrated
             || pause != t.pause
             || self.last_remove.is_some_and(|(_, at)| t.since <= at)
             || t.depth > self.live[i].limit
@@ -150,6 +156,11 @@ impl Balance {
             return None;
         }
         if now.saturating_duration_since(t.since) >= SLOW {
+            // Dialing and binding the key are not a slow read. Requests that
+            // waited for them are only late 8 s after the first answer.
+            if now.saturating_duration_since(t.since.max(ready)) < SLOW {
+                return None;
+            }
             return self.timed_out(t.slot, now);
         }
         let session = &mut self.live[i];
@@ -255,6 +266,27 @@ mod tests {
         assert_eq!(b.capacity(), 12 * PART);
         b.start_large(128);
         assert_eq!(b.capacity(), 32 * PART);
+    }
+
+    #[test]
+    fn a_slow_opening_is_not_a_slow_read_but_later_delays_are() {
+        let mut b = Balance::new(8);
+        let now = Instant::now();
+        b.start_large(128);
+        let mut opening = fill(&mut b, now);
+        let late = opening.split_off(28);
+        let ready = now + SLOW;
+        for t in opening {
+            assert!(b.finish(t, ready, true, 0).is_none());
+        }
+        assert_eq!((b.count(), b.capacity(), b.timeouts), (4, 32 * PART, 0));
+        // The last read of each session still arrives 8 s after its first.
+        let last = b.live[3].slot;
+        let removed: Vec<_> = late
+            .into_iter()
+            .filter_map(|t| b.finish(t, ready + SLOW, true, 0))
+            .collect();
+        assert_eq!((removed, b.count()), (vec![last], 3));
     }
 
     #[test]

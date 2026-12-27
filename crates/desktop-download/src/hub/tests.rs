@@ -216,6 +216,26 @@ async fn large_start_only_applies_to_fresh_media_demand() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_slow_handshake_keeps_every_starting_session() {
+    let e = engine();
+    let mut reads = Vec::new();
+    for i in 0..32 {
+        let offset = i * PART as u64;
+        reads.push(
+            e.hub
+                .grant_while((1, 0), Zone::Media(4), offset, true, true, || true)
+                .await
+                .unwrap(),
+        );
+    }
+    advance(Duration::from_secs(12)).await;
+    for read in reads {
+        assert!(read.finish());
+    }
+    assert_eq!(e.window_bytes(), 32 * PART);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_superseded_sender_cannot_reinsert_a_high_priority_queue_entry() {
     let e = engine();
     let h = &e.hub;
