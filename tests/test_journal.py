@@ -649,9 +649,17 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             ("error_wrong_message", UserError, "rejected", 1),
             ("error_invalid_queue_hash", UserError, "rejected", 1),
             ("error_read_queue_hash", UserError, "rejected", 1),
+            ("error_rpc_bad_request", UserError, "rejected", 1),
+            ("error_random", UserError, "rejected", 1),
+            ("error_missing_file", UserError, "rejected", 1),
             ("error_timeout", SendUnknown, "unknown", 2),
             ("error_random_id_duplicate", SendUnknown, "unknown", 3),
             ("global_flood", SendUnknown, "unknown", 4),
+            ("error_new_code", SendUnknown, "unknown", 5),
+            ("error_session", SendUnknown, "unknown", 6),
+            ("error_rpc", SendUnknown, "unknown", 7),
+            ("error_invalid_io", SendUnknown, "unknown", 8),
+            ("error_dc_auth", SendUnknown, "unknown", 9),
         ):
             with self.subTest(mode=mode):
                 client = self.client(mode)

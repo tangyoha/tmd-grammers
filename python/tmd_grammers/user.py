@@ -55,11 +55,17 @@ _SEND_REJECTIONS = frozenset(
         "wrong_peer",
         "unsupported_peer",
         "invalid_peer",
+        "invalid_id",
+        "invalid_username",
+        "no_channel",
         "channel_private",
         "channel_invalid",
         "message_ids_empty",
         "message_id_invalid",
+        # Metadata checks and upload staging can return these directly.
+        # A generic 400 from the final send would be send_unknown instead.
         "rpc_forbidden",
+        "rpc_bad_request",
         "invalid_album",
         "invalid_topic",
         "invalid_entity",
@@ -75,6 +81,8 @@ _SEND_REJECTIONS = frozenset(
         "upload_rejected",
         # Local output and digest validation happen before upload/publication.
         "missing_receipt",
+        "missing_file",
+        "random",  # Upload file ID could not be generated.
         "invalid_queue_hash",
         "read_queue_hash",
         "read_result",
