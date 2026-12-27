@@ -207,6 +207,12 @@ for line in sys.stdin.buffer:
         )
         active = None
     elif op == "send":
+        if mode == "global_flood":
+            print(json.dumps(dict(ok=False, error="flood_wait")), flush=True)
+            sys.exit(1)
+        if mode.startswith("error_"):
+            reply(number, mode.removeprefix("error_"), "error")
+            continue
         if mode == "scope" and log.read_text().splitlines().count("send") == 1:
             assert args["source_scope"] == {"id": 41, "forum": True}
             assert args["topic"] is None

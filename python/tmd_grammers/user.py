@@ -44,6 +44,42 @@ _FATAL = frozenset(
     )
 )
 
+_SEND_REJECTIONS = frozenset(
+    (
+        "invalid_delivery",
+        "invalid_upload_size",
+        "no_message",
+        "invalid_album",
+        "invalid_topic",
+        "invalid_entity",
+        "source_changed",
+        "media_changed",
+        "text_forbidden",
+        "media_forbidden",
+        "content_protected",
+        "write_forbidden",
+        "caption_too_long",
+        "text_too_long",
+        "send_rejected",
+        "upload_rejected",
+        "missing_receipt",
+        "sha256_mismatch",
+        "size_mismatch",
+        "unsupported_media",
+        "unsupported_message",
+        "empty_text",
+        "request_too_large",
+        "missing_output",
+        "unsafe_file",
+        "unsafe_path",
+        "invalid_request",
+        "invalid_mention",
+        "no_media",
+        "upload_unconfirmed",
+        "read_upload",
+    )
+)
+
 
 def checked_proxy(proxy):
     """Validate the structured route before handing it to a subprocess."""
@@ -214,6 +250,8 @@ def _topic_page(data, ids, cursor):
 
 class UserClient:
     """Create in the application loop. Startup never asks for a second login."""
+
+    atomic_delivery_attempts = True
 
     def __init__(
         self,
@@ -389,6 +427,7 @@ class UserClient:
         cancelled=None,
         paused=None,
         write=False,
+        prepare=None,
         before_write=None,
     ):
         for attempt in range(2):
@@ -404,17 +443,24 @@ class UserClient:
             # submit may lose the pipe while queued behind the writer lock.
             # Only its synchronous pre-write hook crosses the ambiguity boundary.
             dispatched = False
+            future = None
 
             def mark_dispatch():
                 nonlocal dispatched
+                dispatched = True
                 if before_write is not None:
                     before_write()
-                dispatched = True
 
             try:
-                number, future, interrupted = await c.submit(
-                    request, progress, mark_dispatch if write else before_write
+                submission = await c.submit(
+                    request,
+                    progress,
+                    mark_dispatch if write else before_write,
+                    prepare=prepare,
                 )
+                if submission is None:
+                    return None
+                number, future, interrupted = submission
                 started = heartbeat = time.monotonic()
                 health = None
                 try:
@@ -485,11 +531,15 @@ class UserClient:
                 if str(exc) in _FATAL:
                     self._fatal = str(exc)
                     c._fail(exc)
-                if (
-                    write
-                    and dispatched
-                    and str(exc)
-                    in {
+                # Only the terminal error of this request can prove rejection.
+                # An identically named callback, ping or broadcast error cannot.
+                if write and dispatched and (
+                    future is None
+                    or not future.done()
+                    or future.cancelled()
+                    or future.exception() is not exc
+                    or exc._broadcast
+                    or str(exc) in {
                         "timeout",
                         "cancelled",
                         "protocol",
@@ -848,11 +898,17 @@ class UserClient:
         cancelled=None,
         cleanup=False,
         retry=False,
+        attempt=None,
     ):
         """Persist before dispatch. An ambiguous write is never repeated automatically.
 
         retry=True lets the caller send members without a receipt again, under
         their first random IDs. The caller limits how often it does so.
+
+        If provided, attempt.reserve(db) and attempt.refund(db) run synchronously
+        in the journal transactions for this send. Neither may commit or roll
+        back. reserve may return a zero-argument callback to mark the commit
+        in memory immediately before writing the frame.
         """
         source = str(decimal(peer(source)))
         target = str(decimal(peer(target)))
@@ -875,84 +931,70 @@ class UserClient:
             reply=reply,
         )
         async with self._writes:
-            await self._get()
-            if journal.account != int(self.identity["id"]) or journal.binding not in (
-                None,
-                self.binding,
-            ):
-                raise UserError("account_mismatch")
-            if cancelled and cancelled():
-                raise DownloadCancelled("cancelled")
-            key, body, ids = journal.begin(payload, retry=retry)
-            if body is not None:
-                # A source constraint guards the RPC, not the user's delivery
-                # intent. Preserve fingerprints and random IDs from prior runs.
-                if source_topic is not None:
-                    body["source_scope"] = {"id": source_topic, "forum": True}
-                submitted = False
+            connection = await self._get()
 
-                def dispatch():
-                    nonlocal submitted
-                    if cancelled and cancelled():
-                        raise DownloadCancelled("cancelled")
-                    submitted = True
+            def check():
+                if self._closed.is_set() or self._connection is not connection:
+                    raise UserError("send_not_sent")
+                if (
+                    journal.account != int(self.identity["id"])
+                    or journal.binding not in (None, self.binding)
+                    or (connection is not None and connection.binding != self.binding)
+                ):
+                    raise UserError("account_mismatch")
+                if cancelled and cancelled():
+                    raise DownloadCancelled("cancelled")
 
-                try:
-                    receipt = await self._call(
-                        {"op": "send", "args": body},
-                        write=True,
-                        before_write=dispatch,
-                        timeout=None,
-                        cancelled=cancelled,
-                        progress=progress,
-                    )
-                except BaseException as exc:
-                    if not submitted or (
-                        isinstance(exc, UserError)
-                        and str(exc) in ("flood_wait", "send_not_sent")
-                    ):
-                        journal.finish(key, retryable=True)
-                        raise
-                    rejected = isinstance(exc, UserError) and str(exc) in {
-                        "invalid_delivery",
-                        "invalid_upload_size",
-                        "no_message",
-                        "invalid_album",
-                        "invalid_topic",
-                        "invalid_entity",
-                        "source_changed",
-                        "media_changed",
-                        "text_forbidden",
-                        "media_forbidden",
-                        "content_protected",
-                        "write_forbidden",
-                        "caption_too_long",
-                        "text_too_long",
-                        "send_rejected",
-                        "upload_rejected",
-                        "missing_receipt",
-                        "sha256_mismatch",
-                        "size_mismatch",
-                        "unsupported_media",
-                        "unsupported_message",
-                        "empty_text",
-                        "request_too_large",
-                        "missing_output",
-                        "unsafe_file",
-                        "unsafe_path",
-                        "invalid_request",
-                        "invalid_mention",
-                        "no_media",
-                        "upload_unconfirmed",
-                        "read_upload",
-                    }
-                    if isinstance(exc, UserError) and str(exc) == "send_cancelled":
-                        journal.finish(key, retryable=True)
-                        raise DownloadCancelled("cancelled") from None
-                    journal.finish(key, rejected=rejected)
-                    if not rejected and isinstance(exc, Exception):
-                        raise SendUnknown("send_unknown") from None
+            check()
+            key = body = ids = on_commit = None
+            submitted = False
+
+            def prepare(encode_request):
+                nonlocal key, body, ids, on_commit
+                with journal.transaction():
+                    check()
+                    key, body, ids = journal._begin(payload, retry=retry)
+                    if body is None:
+                        return None
+                    # The source scope guards the RPC, not the stored intent.
+                    if source_topic is not None:
+                        body["source_scope"] = {"id": source_topic, "forum": True}
+                    frame = encode_request({"op": "send", "args": body})
+                    if attempt is not None:
+                        on_commit = attempt.reserve(journal.db)
+                    return frame
+
+            def dispatch():
+                nonlocal submitted
+                submitted = True
+                if on_commit is not None:
+                    on_commit()
+
+            try:
+                receipt = await self._call(
+                    {"op": "send"},
+                    write=True,
+                    prepare=prepare,
+                    before_write=dispatch,
+                    timeout=None,
+                    cancelled=cancelled,
+                    progress=progress,
+                )
+            except BaseException as exc:
+                if not submitted:
                     raise
+                code = str(exc) if isinstance(exc, UserError) else None
+                retryable = code in ("flood_wait", "send_not_sent", "send_cancelled")
+                rejected = code in _SEND_REJECTIONS
+                journal.finish(
+                    key, rejected=rejected, retryable=retryable, attempt=attempt
+                )
+                if code == "send_cancelled":
+                    raise DownloadCancelled("cancelled") from None
+                if not (retryable or rejected) and isinstance(exc, Exception):
+                    raise SendUnknown("send_unknown") from None
+                raise
+            if body is not None:
                 ids = receipt.get("ids") if isinstance(receipt, dict) else None
                 if (
                     journal.finish(key, ids if isinstance(ids, list) else [])

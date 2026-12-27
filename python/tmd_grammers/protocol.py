@@ -32,6 +32,8 @@ CAPS = frozenset(
 class UserError(DownloadError):
     """Only a fixed worker error code is safe to display."""
 
+    _broadcast = False
+
 
 class PipeLost(UserError):
     """The peer exited or stopped draining the pipe."""
@@ -235,7 +237,10 @@ class Connection:
                 self._reaper = asyncio.create_task(self._reap_failed())
         for future, _ in self.pending.values():
             if not future.done():
-                future.set_exception(type(exc)(*exc.args))
+                # A generation-wide error cannot prove the outcome of a send.
+                error = type(exc)(*exc.args)
+                error._broadcast = True
+                future.set_exception(error)
         self.pending.clear()
 
     async def _reap_failed(self):
@@ -288,7 +293,7 @@ class Connection:
         except Exception:
             self._fail(UserError("protocol"))
 
-    async def submit(self, request, progress=None, before_write=None):
+    async def submit(self, request, progress=None, before_write=None, *, prepare=None):
         async with self.lock:
             priority = request["op"] in ("cancel", "shutdown")
             if not self.alive and not (
@@ -299,9 +304,20 @@ class Connection:
                 raise UserError("busy")
             self.serial += 1
             number = self.serial
-            data = encode(
-                dict(v=VERSION, epoch=self.epoch, id=number, request=request), LIMIT
-            )
+
+            def encode_request(message):
+                return encode(
+                    dict(v=VERSION, epoch=self.epoch, id=number, request=message), LIMIT
+                )
+
+            # Dispatch preparation may commit a send intent. Do not yield from
+            # that point through write(), or keep a transaction open for drain().
+            if prepare is None:
+                data = encode_request(request)
+            else:
+                data = prepare(encode_request)
+                if data is None:
+                    return None
             if before_write:
                 before_write()
             future = asyncio.get_running_loop().create_future()
