@@ -236,7 +236,9 @@ async def publish(client, journal, payload, source_topic, retry, attempt, cancel
             ):
                 raise ValueError("invalid_delivery")
             proofs.append(proof)
-    scope = _digest([client.binding, source_topic, proofs])
+    # An empty scope marks a forward whose original source cannot be proven.
+    # Even a manual absence check cannot supply that missing evidence.
+    scope = "" if None in proofs else _digest([client.binding, source_topic, proofs])
     key = ticket = ids = None
     staged = False
 

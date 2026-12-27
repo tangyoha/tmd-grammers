@@ -27,7 +27,7 @@ def inspect_delivery(db, account, source, target, message, *, topic=None, reply=
         "reply": reply,
     }
     matches = db.execute(
-        f"SELECT d.operation,d.state,d.reason {_ON_ROUTE}", _on_route(route, message)
+        f"SELECT d.operation,d.state,d.reason,d.mode {_ON_ROUTE}", _on_route(route, message)
     ).fetchall()
     parked = db.execute(
         "SELECT random_id FROM withdrawn WHERE source=? AND target=? "
@@ -54,7 +54,13 @@ def inspect_delivery(db, account, source, target, message, *, topic=None, reply=
             "reason": None,
             "conflict": bool(parked),
         }
-    key, state, reason = matches[0]
+    key, state, reason, mode = matches[0]
+    missing_proof = mode == "forward" and (
+        not recorded("publish_history", "operation", key)
+        or not db.execute(
+            "SELECT 1 FROM publish_history WHERE operation=? AND scope!=''", (key,)
+        ).fetchone()
+    )
     if state == "publishing" or recorded("publish_attempts", "operation", key):
         state = "pending"
         flags["active"] = True
@@ -82,6 +88,7 @@ def inspect_delivery(db, account, source, target, message, *, topic=None, reply=
         "reason": reason,
         "conflict": bool(
             parked
+            or missing_proof
             or flags.get("active")
             or len(matches) != 1
             or evidence

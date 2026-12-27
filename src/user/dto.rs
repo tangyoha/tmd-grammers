@@ -214,6 +214,23 @@ impl Media {
     }
 }
 
+/// Forwarding publishes the server's original entities, including types we
+/// cannot display. Compute the same opaque proof at read and at dispatch.
+/// The proof adds no raw TL fields to IPC or the durable publication record.
+pub(super) fn source_digest(text: &str, entities: &[e::MessageEntity]) -> String {
+    use grammers_client::tl::Serializable;
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"tmd-forward-source-v1\0");
+    digest.update((text.len() as u64).to_le_bytes());
+    digest.update(text.as_bytes());
+    digest.update((entities.len() as u64).to_le_bytes());
+    for entity in entities {
+        entity.serialize(&mut |bytes| digest.update(bytes));
+    }
+    format!("{:x}", digest.finalize())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Message {
     pub id: i32,
@@ -227,6 +244,8 @@ pub struct Message {
     pub sender_username: Option<String>,
     pub text: String,
     pub entities: Vec<Entity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_digest: Option<String>,
     pub reply_id: Option<i32>,
     pub topic_id: Option<i32>,
     pub group_id: Option<String>,
@@ -333,6 +352,7 @@ impl Message {
             sender_username: sender.and_then(|i| names.get(&i).cloned()),
             text: String::new(),
             entities: Vec::new(),
+            forward_digest: None,
             reply_id,
             topic_id: if topic_created { Some(id) } else { topic_id },
             group_id: None,
@@ -340,6 +360,10 @@ impl Message {
             media: None,
         };
         if let e::Message::Message(m) = raw {
+            result.forward_digest = Some(source_digest(
+                &m.message,
+                m.entities.as_deref().unwrap_or_default(),
+            ));
             result.text = m.message.clone();
             result.edit_date = m.edit_date;
             result.protected |= m.noforwards;

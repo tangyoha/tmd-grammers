@@ -3,6 +3,7 @@
 mod entities;
 mod rpc;
 mod upload;
+use super::dto::source_digest;
 use super::{Account, Dialog, Entity, Media, canonical};
 use crate::Result;
 use grammers_client::{
@@ -10,7 +11,6 @@ use grammers_client::{
     tl::{enums as e, types as t},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs::File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -235,20 +235,6 @@ fn album_kind(kind: &str) -> Result<&'static str> {
     }
 }
 
-// ForwardMessages takes only message IDs. A second edit can have exactly
-// the same Telegram timestamp, so compare portable text and entities too.
-fn source_digest(text: &str, entities: &[e::MessageEntity]) -> Result<String> {
-    let entities = entities
-        .iter()
-        .map(|raw| {
-            let e = Entity::from_tl(raw).ok_or("source_changed")?;
-            Ok((e.kind, e.offset, e.length, e.value))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let canonical = serde_json::to_vec(&(text, entities)).map_err(|_| "source_changed")?;
-    Ok(format!("{:x}", Sha256::digest(canonical)))
-}
-
 fn check_source(
     d: &Dialog,
     dest: &Dialog,
@@ -274,7 +260,7 @@ fn check_source(
         return Err("source_changed");
     }
     if let Some(expected) = &member.source_digest
-        && &source_digest(&m.message, m.entities.as_deref().unwrap_or_default())? != expected
+        && &source_digest(&m.message, m.entities.as_deref().unwrap_or_default()) != expected
     {
         return Err("source_changed");
     }
@@ -576,7 +562,7 @@ mod tests {
         }
     }
     #[test]
-    fn forward_source_digest_matches_canonical_utf8_and_preserves_link_targets() {
+    fn forward_source_digest_preserves_link_targets_and_utf8() {
         let link = |url: &str| {
             e::MessageEntity::TextUrl(t::MessageEntityTextUrl {
                 offset: 0,
@@ -584,15 +570,39 @@ mod tests {
                 url: url.into(),
             })
         };
-        let expected = "48d76f2cacac1e63ae631620705fcdb301708d3ef0c06b1913db0c2ffe779e36";
+        let original = source_digest("图文🚀", &[link("https://example.org/a")]);
         assert_eq!(
-            source_digest("图文🚀", &[link("https://example.org/a")]).unwrap(),
-            expected
+            original,
+            "6c3b3205b2d082c92707d1248986abafd12753f5df94716173d8bdedae61204b"
         );
         assert_ne!(
-            source_digest("图文🚀", &[link("https://example.org/b")]).unwrap(),
-            expected
+            source_digest("图文🚀", &[link("https://example.org/b")]),
+            original
         );
+        assert_ne!(source_digest("图文🚀", &[]), original);
+    }
+
+    #[test]
+    fn unchanged_formatted_date_can_be_forwarded_and_its_value_is_part_of_the_proof() {
+        let date = |date| {
+            e::MessageEntity::FormattedDate(t::MessageEntityFormattedDate {
+                offset: 0,
+                length: 5,
+                date,
+                relative: true,
+                short_time: false,
+                long_time: false,
+                short_date: false,
+                long_date: false,
+                day_of_week: false,
+            })
+        };
+        assert!(Entity::from_tl(&date(42)).is_none());
+        let first = source_digest("today", &[date(42)]);
+        assert_eq!(source_digest("today", &[date(42)]), first);
+        assert_ne!(source_digest("today", &[date(43)]), first);
+        assert_ne!(source_digest("other", &[date(42)]), first);
+        assert_ne!(source_digest("today", &[]), first);
     }
 
     #[test]
@@ -715,9 +725,7 @@ mod tests {
                 media_id: None,
                 size: None,
                 group_id: None,
-                source_digest: Some(
-                    "aa5598c670c7f9c9ab8594d942390dad96b52631bfb78d060476b9a719365947".into(),
-                ),
+                source_digest: Some(source_digest("", &[])),
                 ..member(8)
             }],
         };
@@ -750,6 +758,44 @@ mod tests {
         msg.message = "edited within the same second".into();
         assert_eq!(check(&msg), Err("source_changed"));
         msg.message.clear();
+        msg.entities = Some(vec![]);
+        assert_eq!(check(&msg), Ok(()));
+        // An unrendered edit must still change the proof on the same source ID.
+        let diff = |old: &str| {
+            e::MessageEntity::DiffReplace(t::MessageEntityDiffReplace {
+                offset: 0,
+                length: 4,
+                old_text: old.to_owned(),
+            })
+        };
+        msg.message = "text".into();
+        msg.entities = Some(vec![diff("private former text")]);
+        let raw = e::Message::Message(msg.clone());
+        let dto = crate::user::Message::from_raw(&raw, &d.chat, 41, &Default::default())
+            .unwrap()
+            .unwrap();
+        assert!(dto.entities.is_empty());
+        assert!(
+            !serde_json::to_string(&dto)
+                .unwrap()
+                .contains("private former text")
+        );
+        let original = Member {
+            source_digest: dto.forward_digest,
+            media_id: None,
+            size: None,
+            group_id: None,
+            ..member(8)
+        };
+        assert!(original.source_digest.is_some());
+        assert!(check_source(&d, &d, &original, &raw, &job).is_ok());
+        msg.entities = Some(vec![diff("changed")]);
+        assert_eq!(
+            check_source(&d, &d, &original, &e::Message::Message(msg.clone()), &job).map(|_| ()),
+            Err("source_changed")
+        );
+        msg.message.clear();
+        msg.entities = None;
         header.reply_to_top_id = Some(42);
         msg.reply_to = Some(header.into());
         assert_eq!(check(&msg), Err("send_not_sent"));

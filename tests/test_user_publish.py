@@ -404,6 +404,22 @@ class RecoveryGuardsTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(SendUnknown):
                     await client.deliver(j, **job)
                 self.assertEqual(j.member_states(41, 93, [9, 10]), {9: "review", 10: "review"})
+                # A stored proof permits an exact manual retry. A
+                # missing proof, including a legacy forward, cannot be restored.
+                tracked = inspect_delivery(j.db, 41, 41, 93, 9)["operation"]
+                j.reconcile(tracked, verified_absent=True)
+                missing = inspect_delivery(j.db, 41, 41, 93, 10)["operation"]
+                legacy = dict(payload(), mode="forward")
+                legacy["members"][0].update(message_id=11, text="")
+                old, _, _ = j.begin(legacy)
+                j.finish(old)
+                for mid in (10, 11):
+                    self.assertTrue(inspect_delivery(j.db, 41, 41, 93, mid)["conflict"])
+                for key in (missing, old):
+                    with self.assertRaisesRegex(UserError, "receipt_conflict"):
+                        j.reconcile(key, verified_absent=True)
+                j.reconcile(missing, confirmed=[5010])
+                self.assertEqual(j.member_states(41, 93, [10]), {10: "confirmed"})
 
     async def test_first_send_binds_before_an_interrupted_ticket_can_exist(self):
         with tempfile.TemporaryDirectory() as tmp:

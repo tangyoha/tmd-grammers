@@ -223,7 +223,7 @@ class Journal:
             self.db.execute(
                 "UPDATE deliveries SET state='review',reason=COALESCE(reason,'interrupted') "
                 "WHERE state IN ('pending','unknown') OR (state IN ('ready','rejected','uncertain') "
-                "AND reason IS NOT 'manually_verified_absent' AND NOT EXISTS "
+                "AND (reason IS NOT 'manually_verified_absent' OR mode='forward') AND NOT EXISTS "
                 "(SELECT 1 FROM publish_history h WHERE h.operation=deliveries.operation))"
             )
             for (key,) in self.db.execute(
@@ -421,6 +421,7 @@ class Journal:
             stored = self._members(key)
             if (retry_unknown or guarded) and (
                 not history or (history[0] and scope != history[0])
+                or (payload["mode"] == "forward" and not history[0])
                 or history[1] != self._seal(key, history[0])
                 or (retry_unknown and (
                     not scope or not 0 < history[2] < 3 or len(members) != 1 or group is not None
@@ -660,6 +661,12 @@ class Journal:
             raise UserError("invalid_delivery_state")
         if self.db.execute(
             "SELECT 1 FROM publish_attempts WHERE operation=?", (key,)
+        ).fetchone():
+            raise UserError("receipt_conflict")
+        if verified_absent and self.db.execute(
+            "SELECT 1 FROM deliveries d LEFT JOIN publish_history h USING(operation) "
+            "WHERE d.operation=? AND d.mode='forward' AND COALESCE(h.scope,'')=''",
+            (key,),
         ).fetchone():
             raise UserError("receipt_conflict")
         rows = self._members(key)
