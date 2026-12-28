@@ -246,6 +246,8 @@ pub(super) fn senders(users: &[e::User]) -> HashMap<i64, String> {
 
 /// Forum roots and General are resolved exactly once, from the TL header.
 /// Keep ordinary chat metadata unchanged, including the absence of a topic.
+/// Replies without the topic flag belong to General. Those sent before the
+/// group became a forum still name the top of their old thread.
 pub(super) fn reply(
     forum: bool,
     peer: &e::Peer,
@@ -259,10 +261,7 @@ pub(super) fn reply(
     if !forum {
         return Ok((parent, top.or(if h.forum_topic { parent } else { None })));
     }
-    if parent.is_some_and(|id| id <= 0)
-        || top.is_some_and(|id| id <= 0)
-        || (!h.forum_topic && top.is_some())
-    {
+    if parent.is_some_and(|id| id <= 0) || top.is_some_and(|id| id <= 0) {
         return Err("invalid_topic");
     }
     let topic = if !h.forum_topic {
@@ -415,6 +414,7 @@ mod tests {
         for (flag, parent, top, remote, want) in [
             (false, 33, None, false, 1),
             (false, 33, None, true, 1),
+            (false, 33, Some(41), false, 1),
             (true, 41, None, false, 41),
             (true, 70, Some(41), false, 41),
             (true, 70, Some(41), true, 41),
@@ -450,7 +450,6 @@ mod tests {
             header(true, None, None, false),
             header(true, Some(1), Some(0), false),
             header(true, Some(-2), Some(41), false),
-            header(false, Some(33), Some(41), false),
         ] {
             assert_eq!(reply(true, &peer, Some(&h)), Err("invalid_topic"));
         }

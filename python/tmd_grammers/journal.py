@@ -52,6 +52,19 @@ def _valid_ids(ids, n):
     ) == len(known)
 
 
+# One source message on one route. A legacy explicit General destination (1) aliases NULL.
+_ON_ROUTE = (
+    "FROM members m JOIN deliveries d ON d.operation=m.operation "
+    "WHERE m.source_id=? AND d.source=? AND d.target=? "
+    "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) AND d.reply IS ?"
+)
+
+
+def _on_route(payload, message_id):
+    topic = payload.get("topic")
+    return message_id, payload["source"], payload["target"], topic, topic, payload.get("reply")
+
+
 class Journal:
     """Keep the app's write lease across worker restarts and offline recovery."""
 
@@ -163,7 +176,7 @@ class Journal:
             if self._bound:
                 return
             self.db.execute(
-                "UPDATE deliveries SET state='unknown', reason='interrupted' WHERE state='pending'"
+                "UPDATE deliveries SET state='unknown', reason=COALESCE(reason,'interrupted') WHERE state='pending'"
             )
         self._bound = True
 
@@ -180,7 +193,52 @@ class Journal:
             (operation, _digest(payload)),
         ).fetchone() is not None
 
-    def begin(self, payload):
+    def _take_over(self, payload, source_ids):
+        """Move the unconfirmed members of a retry out of their earlier requests.
+
+        Returns their random IDs, so Telegram can still recognize a repeat. If
+        one of those requests may have arrived, also returns the reason and the
+        IDs from malformed receipts. Members outside the retry stay in their
+        request, with its state.
+        """
+        random_ids, reasons, operations, evidence = {}, set(), set(), set()
+        for message_id in source_ids:
+            for key, state, reason, random_id in self.db.execute(
+                f"SELECT d.operation,d.state,d.reason,m.random_id {_ON_ROUTE} "
+                "AND m.remote_id IS NULL AND d.state IN ('ready','unknown','rejected')",
+                _on_route(payload, message_id),
+            ).fetchall():
+                random_ids.setdefault(message_id, random_id)
+                operations.add(key)
+                if state == "unknown":
+                    reasons.add(reason)
+                self.db.execute("DELETE FROM members WHERE random_id=?", (random_id,))
+        for key in operations:
+            left = self._members(key)
+            evidence.update(
+                self.db.execute("SELECT remote_id FROM receipt_evidence WHERE operation=?", (key,))
+            )
+            self.db.execute("DELETE FROM upload_fingerprints WHERE operation=?", (key,))
+            if any(remote is None for _, _, remote in left):
+                # The request no longer matches its first selection. Receipts go by position.
+                self.db.execute("UPDATE deliveries SET fingerprint='' WHERE operation=?", (key,))
+                self.db.executemany(
+                    "UPDATE members SET position=? WHERE random_id=?",
+                    ((index, random_id) for index, (_, random_id, _) in enumerate(left)),
+                )
+                continue
+            self.db.execute("DELETE FROM receipt_evidence WHERE operation=?", (key,))
+            if left:
+                self.db.execute(
+                    "UPDATE deliveries SET state='confirmed',reason=NULL,fingerprint='' WHERE operation=?", (key,)
+                )
+            else:
+                self.db.execute("DELETE FROM deliveries WHERE operation=?", (key,))
+        # A malformed receipt proves that something arrived, so it cannot be ruled out by hand.
+        reason = "malformed" if "malformed" in reasons else "unknown" if reasons else None
+        return random_ids, reason, evidence
+
+    def begin(self, payload, *, retry=False):
         account = self.account
         if account is None or not self._bound:
             raise UserError("account_not_bound")
@@ -231,6 +289,8 @@ class Journal:
         upload = _upload_fingerprint(payload)
         now = int(time.time())
         with self.transaction():
+            # A pending request holds the reason why an earlier one may have arrived.
+            random_ids, earlier, evidence = self._take_over(payload, source_ids) if retry else ({}, None, ())
             row = self.db.execute(
                 "SELECT fingerprint,state,reason FROM deliveries WHERE operation=?",
                 (key,),
@@ -266,24 +326,12 @@ class Journal:
             else:
                 for message_id in source_ids:
                     overlap = self.db.execute(
-                        "SELECT 1 FROM members m JOIN deliveries d ON d.operation=m.operation "
-                        "WHERE m.source_id=? AND d.source=? AND d.target=? "
-                        # A legacy explicit General destination (1) aliases NULL.
-                        "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) "
-                        "AND d.reply IS ? LIMIT 1",
-                        (
-                            message_id,
-                            payload["source"],
-                            payload["target"],
-                            payload.get("topic"),
-                            payload.get("topic"),
-                            payload.get("reply"),
-                        ),
+                        f"SELECT 1 {_ON_ROUTE} LIMIT 1", _on_route(payload, message_id)
                     ).fetchone()
                     if overlap:
                         raise UserError("operation_payload_mismatch")
                 self.db.execute(
-                    "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',NULL,?)",
+                    "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',?,?)",
                     (
                         key,
                         fingerprint,
@@ -292,8 +340,12 @@ class Journal:
                         payload["mode"],
                         payload.get("topic"),
                         payload.get("reply"),
+                        earlier,
                         now,
                     ),
+                )
+                self.db.executemany(
+                    "INSERT INTO receipt_evidence VALUES(?,?)", ((key, remote) for remote, in evidence)
                 )
                 if upload:
                     self.db.execute(
@@ -306,7 +358,7 @@ class Journal:
                             key,
                             index,
                             m["message_id"],
-                            str(secrets.randbelow(2**63 - 1) + 1),
+                            random_ids.get(m["message_id"]) or str(secrets.randbelow(2**63 - 1) + 1),
                         ),
                     )
                 stored = self._members(key)
@@ -316,6 +368,23 @@ class Journal:
                 members=[dict(m, random_id=row[1]) for m, row in zip(members, stored)],
             )
         return key, body, None
+
+    def member_states(self, source, target, ids, *, topic=None, reply=None):
+        """Map each source ID ever submitted on this route to its own state. Read only.
+
+        A member with a receipt is confirmed, whatever happened to its album.
+        """
+        route = dict(source=str(source), target=str(target), topic=topic, reply=reply)
+        found = {}
+        for mid in ids:
+            rows = self.db.execute(
+                f"SELECT d.state,m.remote_id {_ON_ROUTE}", _on_route(route, mid)
+            ).fetchall()
+            if any(remote is not None for _, remote in rows):
+                found[mid] = "confirmed"
+            elif rows:
+                found[mid] = rows[0][0]
+        return found
 
     def _record(self, key, state, ids, reason):
         rows = self._members(key)
@@ -334,11 +403,18 @@ class Journal:
         )
 
     def finish(self, key, ids=None, rejected=False, retryable=False):
+        """Record the outcome.
+
+        A retry that was not sent or was rejected says nothing about an earlier
+        request that may have arrived, so the members stay unknown.
+        """
         with self.transaction():
-            if self.db.execute(
-                "SELECT state FROM deliveries WHERE operation=?", (key,)
-            ).fetchone() != ("pending",):
+            row = self.db.execute(
+                "SELECT state,reason FROM deliveries WHERE operation=?", (key,)
+            ).fetchone()
+            if not row or row[0] != "pending":
                 raise UserError("invalid_delivery_state")
+            earlier = row[1]
             count = len(self._members(key))
             malformed = ids is not None and not _valid_ids(ids, count)
             if malformed:
@@ -365,11 +441,13 @@ class Journal:
                 state = "unknown"
             elif retryable and not any(ids):
                 state = "ready"
+            if earlier and state in ("ready", "rejected"):
+                state = "unknown"
             self._record(
                 key,
                 state,
                 ids,
-                "malformed" if malformed else None if state == "confirmed" else state,
+                "malformed" if malformed else None if state == "confirmed" else earlier or state,
             )
         return state
 

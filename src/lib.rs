@@ -45,6 +45,14 @@ pub fn classify(error: InvocationError) -> &'static str {
         InvocationError::Rpc(r) if r.is("TIMEOUT") => "rpc_timeout",
         InvocationError::Rpc(r) if r.code >= 500 => "rpc_server",
         InvocationError::Rpc(r) if r.code == 403 => "rpc_forbidden",
+        // Batch readers can isolate bad message IDs. Other 400 errors must
+        // still abort the lookup instead of looking like missing messages.
+        InvocationError::Rpc(r) if r.code == 400 && r.is("MESSAGE_IDS_EMPTY") => {
+            "message_ids_empty"
+        }
+        InvocationError::Rpc(r) if r.code == 400 && r.is("MESSAGE_ID_INVALID") => {
+            "message_id_invalid"
+        }
         InvocationError::Rpc(r) if r.code == 400 => "rpc_bad_request",
         InvocationError::Rpc(_) => "rpc",
         InvocationError::Io(e) if network_error(&e) => "network",
@@ -69,6 +77,11 @@ fn rpc_errors_use_fixed_public_categories() {
         }))
     };
     assert_eq!(rpc(400, "CHANNEL_PRIVATE"), "channel_private");
+    assert_eq!(rpc(400, "MESSAGE_IDS_EMPTY"), "message_ids_empty");
+    assert_eq!(rpc(400, "MESSAGE_ID_INVALID"), "message_id_invalid");
+    assert_eq!(rpc(400, "OTHER_INVALID"), "rpc_bad_request");
+    assert_eq!(rpc(403, "MESSAGE_IDS_EMPTY"), "rpc_forbidden");
+    assert_eq!(rpc(500, "MESSAGE_ID_INVALID"), "rpc_server");
     assert_eq!(rpc(500, "PRIVATE_DETAILS"), "rpc_server");
     assert_eq!(rpc(420, "FLOOD_WAIT"), "flood_wait");
     assert_eq!(rpc(429, "TIMEOUT"), "flood_wait");

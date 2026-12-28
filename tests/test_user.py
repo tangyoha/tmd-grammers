@@ -418,6 +418,164 @@ class UserPipeTests(CheckedLoop):
             async for _ in client.history(11, cursor=3):
                 self.fail("empty history")
 
+    async def test_history_observer_gets_each_verified_page_before_its_rows(self):
+        client = self.client("normal")
+        pages = [
+            {"items": [{"id": 3}, {"id": 5}], "next_cursor": 6},
+            {"items": [{"id": 9}], "next_cursor": None},
+        ]
+        events = []
+        with patch.object(client, "_query", side_effect=pages):
+            async for row in client.history(11, cursor=3, observe=lambda rows, following: events.append(([r["id"] for r in rows], following))):
+                events.append(row["id"])
+        self.assertEqual(events, [([3, 5], 6), 3, 5, ([9], None), 9])
+        events.clear()
+        for broken in (
+            {"items": [{"id": 5}, {"id": 3}], "next_cursor": None},
+            {"items": [{"id": 5}], "next_cursor": 5},
+        ):
+            with patch.object(client, "_query", return_value=broken):
+                with self.assertRaisesRegex(UserError, "history_not_advancing"):
+                    async for _ in client.history(11, cursor=3, observe=lambda *page: events.append(page)):
+                        self.fail("unverified row")
+        self.assertEqual(events, [])
+
+    async def test_forum_topic_short_pages_and_deleted_ids_through_ipc(self):
+        client = self.client("normal")
+        chat = -1000000000042
+        first = await client.forum_topics(chat, limit=25, query="资料")
+        self.assertEqual(first["topics"], [{"id": 42, "title": "资料"}])
+        self.assertIsInstance(first["next"], str)
+        last = await client.forum_topics(chat, limit=25, query="资料", cursor=first["next"])
+        self.assertEqual(last, {"topics": [{"id": 7, "title": "旧资料"}], "next": None})
+        batch = await client.forum_topics(chat, ids=[1, 7, 1])
+        self.assertEqual(batch, {"topics": [{"id": 1, "title": "General"}], "next": None})
+
+    async def test_forum_pages_split_overfilled_windows_before_following_server_cursor(self):
+        client = self.client("normal")
+        chat = -1000000000042
+        rows = [{"id": i, "title": f"Topic {i}"} for i in (1,3,5,212641,218864,254467,267717)]
+        for size in (1, 3, 5, 100):
+            windows = [{"topics": rows[:6], "next": [123,99,254467,6]},
+                       {"topics": rows[6:], "next": None}]
+            with patch.object(client, "_query", side_effect=windows) as rpc:
+                cursor = None
+                actual = []
+                while True:
+                    result = await client.forum_topics(chat, limit=size, cursor=cursor)
+                    self.assertTrue(0 < len(result["topics"]) <= size)
+                    actual.extend(result["topics"])
+                    cursor = result["next"]
+                    if cursor is None:
+                        break
+                self.assertEqual(actual, rows)
+                self.assertEqual(rpc.await_count, 2)
+                self.assertEqual(rpc.await_args.kwargs["page"]["cursor"], [123,99,254467,6])
+
+    async def test_long_forum_crosses_multiple_rpc_windows_without_repeating_ids(self):
+        client = self.client("normal")
+        rows = [{"id": i, "title": str(i)} for i in range(1, 208)]
+        windows = []
+        for start in range(0, len(rows), 64):
+            chunk = rows[start:start + 64]
+            last = chunk[-1]["id"]
+            after = None if last == len(rows) else [100, 3000 + last, last, last]
+            windows.append({"topics": chunk, "next": after})
+        for size in (1, 3, 25, 64, 100):
+            with patch.object(client, "_query", side_effect=windows) as rpc:
+                cursor = None
+                received = []
+                for _ in range(len(rows)):
+                    page = await client.forum_topics(11, cursor=cursor, limit=size)
+                    self.assertTrue(0 < len(page["topics"]) <= size)
+                    received.extend(page["topics"])
+                    cursor = page["next"]
+                    if cursor is None:
+                        break
+                self.assertIsNone(cursor)
+                self.assertEqual(received, rows)
+                self.assertEqual(rpc.await_count, len(windows))
+
+    async def test_forum_window_is_scoped_repeatable_and_bounded(self):
+        client = self.client("normal")
+        rows = [{"id": i, "title": str(i)} for i in range(1, 6)]
+        with patch.object(client, "_query", return_value={"topics": rows, "next": None}) as rpc:
+            first = await client.forum_topics(11, limit=1, query="abc")
+            cursor = first["next"]
+            page = await client.forum_topics(11, limit=1, query="abc", cursor=cursor)
+            page["topics"][0]["title"] = "changed"
+            again = await client.forum_topics(11, limit=4, query="abc", cursor=cursor)
+            self.assertEqual(again, {"topics": rows[1:], "next": None})
+            for peer_id, query in ((12, "abc"), (11, "xyz")):
+                with self.assertRaisesRegex(ValueError, "invalid_topic_cursor"):
+                    await client.forum_topics(peer_id, query=query, cursor=cursor)
+            self.assertEqual(rpc.await_count, 1)
+            for _ in range(64):
+                await client.forum_topics(11, limit=1)
+            with self.assertRaisesRegex(ValueError, "invalid_topic_cursor"):
+                await client.forum_topics(11, query="abc", cursor=cursor)
+            await client.close()
+            self.assertFalse(client._topic_windows)
+
+    async def test_forum_window_boundary_is_scoped_to_query_and_peer(self):
+        client = self.client("normal")
+        rows = [{"id": i, "title": str(i)} for i in range(1, 101)]
+        pages = [{"topics": rows, "next": [123, 456, 100, 100]},
+                 {"topics": [{"id": 101, "title": "101"}], "next": None}]
+        with patch.object(client, "_query", side_effect=pages) as rpc:
+            cursor = (await client.forum_topics(11, query="x"))["next"]
+            for chat, query in ((11, "y"), (12, "x")):
+                with self.assertRaisesRegex(ValueError, "invalid_topic_cursor"):
+                    await client.forum_topics(chat, query=query, cursor=cursor)
+            last = await client.forum_topics(11, query="x", cursor=cursor)
+            self.assertEqual(last, pages[1])
+            self.assertEqual(rpc.await_count, 2)
+            self.assertEqual(rpc.await_args.kwargs["page"]["cursor"], pages[0]["next"])
+
+    async def test_forum_close_during_query_cannot_recreate_cached_window(self):
+        client = self.client("normal")
+        pending = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+
+        async def query(*args, **kwargs):
+            started.set()
+            return await pending
+
+        with patch.object(client, "_query", side_effect=query):
+            task = asyncio.create_task(client.forum_topics(11, limit=1))
+            await asyncio.wait_for(started.wait(), 5)
+            pending.set_result({"topics": [{"id": i, "title": str(i)} for i in (1, 2)], "next": None})
+            await client.close()
+            with self.assertRaisesRegex(UserError, "closed"):
+                await task
+            self.assertFalse(client._topic_windows)
+            with self.assertRaisesRegex(UserError, "closed"):
+                await client.forum_topics(11, cursor="w:" + "a" * 32 + ":1")
+
+    async def test_reject_invalid_forum_ranges_and_unrequested_metadata(self):
+        client = self.client("normal")
+        for options in [
+            dict(ids=[]), dict(ids=[0]), dict(ids=[True]), dict(ids=list(range(1, 102))),
+            dict(ids=[1], query="test"), dict(ids=[1], cursor="1:1:1:1"), dict(cursor=""),
+            dict(cursor="1:2:3:0"), dict(cursor="1:2:3:2147483648"), dict(cursor="1:2:3"),
+            dict(query="x" * 257), dict(query="\n"), dict(limit=0), dict(limit=101),
+        ]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                await client.forum_topics(11, **options)
+        self.assertFalse(self.log.exists())
+        row = {"id": 1, "title": "General"}
+        for data in [
+            {"topics": [row], "next": [1, 2, 1, 1]},
+            {"topics": [row, row], "next": None},
+            {"topics": [dict(row, id=2)], "next": None},
+            {"topics": [dict(row, peer=11)], "next": None},
+        ]:
+            with patch.object(client, "_query", return_value=data), self.assertRaises(UserError):
+                await client.forum_topics(11, ids=[1])
+        with patch.object(client, "_query", return_value={"topics": [row], "next": [1, 2, 1, 2]}):
+            with self.assertRaisesRegex(UserError, "invalid_topic_cursor"):
+                await client.forum_topics(11, cursor="1:2:1:1")
+
     async def test_query_and_stop_while_a_file_is_active(self):
         client = self.client("cancel")
         stop = asyncio.Event()

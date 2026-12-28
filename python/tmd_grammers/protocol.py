@@ -16,6 +16,7 @@ CAPS = frozenset(
         "resolve_chat",
         "messages",
         "history",
+        "forum_topics",
         "album",
         "discussion",
         "permissions",

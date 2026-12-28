@@ -158,6 +158,19 @@ for line in sys.stdin.buffer:
                 reply(number, "message_too_large", "error")
             else:
                 reply(number, [{"id": i} if i != 2 else None for i in args["ids"]])
+        elif args["method"] == "forum_topics":
+            page = args["page"]
+            assert "forum_topics" in hello["require"] and args["peer"] == "-1000000000042"
+            if page["ids"] is not None:
+                assert page == dict(ids=[1, 7], limit=100, query="", cursor=None)
+                reply(number, {"topics": [{"id": 1, "title": "General"}], "next": None})
+            else:
+                assert page["query"] == "资料" and page["limit"] == 25
+                assert page["cursor"] in (None, [456, 99, 42, 1])
+                if page["cursor"]:
+                    reply(number, {"topics": [{"id": 7, "title": "旧资料"}], "next": None})
+                else:
+                    reply(number, {"topics": [{"id": 42, "title": "资料"}], "next": [456, 99, 42, 1]})
         elif args["method"] == "history":
             start = args["page"]["cursor"]
             if mode == "stuck":
