@@ -47,7 +47,7 @@ def _read(client, journal, ticket, key):
     return row[0], row[1], row[2], row[4:]
 
 
-def _stage(client, journal, ticket, key, scope, attempt, replayable):
+def _stage(client, journal, ticket, key, scope, attempt):
     db = journal.db
     db.execute(
         "INSERT OR IGNORE INTO publish_history VALUES(?,?,?,0,0)",
@@ -58,9 +58,9 @@ def _stage(client, journal, ticket, key, scope, attempt, replayable):
     ).fetchone()
     if (
         not history
-        or history[2] >= 3
+        or history[2]
         or history[1] != journal._seal(key, history[0])
-        or ((history[2] or history[3]) and history[0] and history[0] != scope)
+        or (history[3] and history[0] and history[0] != scope)
     ):
         raise UserError("send_review")
     if history[0] != scope:
@@ -72,14 +72,15 @@ def _stage(client, journal, ticket, key, scope, attempt, replayable):
     if type(durable) is not bool or (durable and journal.ticket_handler is None):
         raise UserError("missing_ticket_handler")
     db.execute("UPDATE deliveries SET state='publishing' WHERE operation=?", (key,))
+    # Keep the old replayable bit in the seal for recovery of existing
+    # tickets. New tickets never authorize a replay after an unknown result.
     db.execute(
-        "INSERT INTO publish_attempts VALUES(?,?,'staging',?,?,?)",
+        "INSERT INTO publish_attempts VALUES(?,?,'staging',?,0,?)",
         (
             ticket,
             key,
             durable,
-            replayable,
-            _attempt_seal(client, ticket, "staging", int(durable), int(replayable), history),
+            _attempt_seal(client, ticket, "staging", int(durable), 0, history),
         ),
     )
 
@@ -119,7 +120,7 @@ def _settle(client, journal, ticket, key, record, receipt):
     """Commit the outcome, task accounting and ACK obligation exactly once."""
     db = journal.db
     with journal.transaction():
-        phase, durable, replayable, history = _read(client, journal, ticket, key)
+        phase, durable, _, history = _read(client, journal, ticket, key)
         risks = history[2]
         code = _validate(record, ticket, key, phase)
         rows = journal._members(key)
@@ -139,13 +140,13 @@ def _settle(client, journal, ticket, key, record, receipt):
         elif record["started"] and code not in _REJECTED and code != "flood_wait":
             risks += 1
             unknown = {r[0] for r, dest in zip(rows, ids) if dest is None}
-            state = "review" if malformed or not replayable or risks >= 3 else "uncertain"
+            state = "review"
             reason = "malformed" if malformed else code or "send_unknown"
             if malformed:
                 journal._evidence(key, remote)
         elif risks:
             # A later rejection cannot disprove a previous publication.
-            state, reason = "uncertain", code or "send_not_sent"
+            state, reason = "review", code or "send_not_sent"
         else:
             state = "ready" if code is None or code in _RETRY else "rejected"
             reason = code or "send_not_sent"
@@ -160,7 +161,7 @@ def _settle(client, journal, ticket, key, record, receipt):
             journal.ticket_handler(db, ticket, unknown)
         db.execute("DELETE FROM publish_attempts WHERE ticket=?", (ticket,))
         db.execute("INSERT INTO publish_acks VALUES(?,?)", (ticket, key))
-    return ids, unknown, code, state, bool(risks or history[3])
+    return ids, unknown, code, state
 
 
 async def _control(client, op, ticket, key):
@@ -259,15 +260,10 @@ async def publish(client, journal, payload, source_topic, retry, attempt, cancel
             for member, proof in zip(job["members"], proofs):
                 if proof is not None:
                     member["source_digest"] = proof
-            replayable = (
-                len(job["members"]) == 1
-                and job["members"][0].get("group_id") is None
-                and None not in proofs
-            )
             connection.publish_serial += 1
             ticket = connection.epoch + format(connection.publish_serial, "032x")
             frame = encode({"op": "send_prepare", "args": {"ticket": ticket, "job": job}})
-            _stage(client, journal, ticket, key, scope, attempt, replayable)
+            _stage(client, journal, ticket, key, scope, attempt)
         staged = True
         return frame
 
@@ -290,7 +286,7 @@ async def publish(client, journal, payload, source_topic, retry, attempt, cancel
             cancelled=cancelled,
         )
         if ids is not None:
-            return key, ids, True, None
+            return key, ids, True
         if prepared is not True or not staged:
             raise UserError("send_not_sent")
         receipt = await client._call(
@@ -315,18 +311,15 @@ async def publish(client, journal, payload, source_topic, retry, attempt, cancel
             raise
         failure = exc
 
-    ids, unknown, code, state, guarded = await _collect(
+    ids, unknown, code, state = await _collect(
         client, journal, ticket, key, receipt=receipt, attempt=attempt
     )
     if state == "confirmed":
-        # A receipt recovered across a generation change, or after an earlier
-        # unknown, proves delivery but cannot authorize deleting a newer file.
-        direct = receipt is not None and not guarded and client._connection is connection
-        return key, ids, False, connection if direct else None
+        return key, ids, False
     if isinstance(failure, asyncio.CancelledError):
         raise failure
     if unknown:
-        raise SendUnknown("send_review" if state == "review" else "send_unknown")
+        raise SendUnknown("send_review")
     if code in ("send_cancelled", "cancelled"):
         raise DownloadCancelled("cancelled")
     if code:

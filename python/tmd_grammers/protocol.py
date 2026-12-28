@@ -25,7 +25,6 @@ CAPS = frozenset(
         "status",
         "send",
         "publish_ticket",
-        "cleanup",
     )
 )
 
@@ -133,6 +132,7 @@ class Connection:
         self.pending = {}
         self.serial = 0
         self.publish_serial = 0
+        self._send_id = None
         self.lock = asyncio.Lock()
         self.broken = None
         self.closing = False
@@ -233,10 +233,11 @@ class Connection:
             self.broken = exc
             if self.proc and self.proc.stdin:
                 self.proc.stdin.close()
-            if self.proc and self.proc.returncode is None and not self.closing:
+            publishing = self._send_id in self.pending
+            if self.proc and self.proc.returncode is None and (publishing or not self.closing):
                 # The pump owns stdout until it exits. Close stdin first so
-                # the worker can drain writes and release the account lock.
-                self._reaper = asyncio.create_task(self._reap_failed())
+                # Rust has its 20s receipt window plus time to persist and exit.
+                self._reaper = asyncio.create_task(self._reap_failed(25 if publishing else 3))
         for future, _ in self.pending.values():
             if not future.done():
                 # A generation-wide error cannot prove the outcome of a send.
@@ -245,19 +246,23 @@ class Connection:
                 future.set_exception(error)
         self.pending.clear()
 
-    async def _reap_failed(self):
+    async def _reap_failed(self, timeout):
         if self.reader and not self.reader.done():
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
 
         async def discard():
             # Stop interpreting frames, but empty the pipe until the peer exits.
-            while await self.proc.stdout.read(65536):
+            try:
+                while await self.proc.stdout.read(65536):
+                    pass
+            except OSError:
+                # A failed output pipe does not mean the worker has exited.
                 pass
             await self.proc.wait()
 
         try:
-            await asyncio.wait_for(discard(), 3)
+            await asyncio.wait_for(discard(), timeout)
         except (OSError, RuntimeError, asyncio.TimeoutError):
             await reap(self.proc)
 
@@ -327,6 +332,8 @@ class Connection:
             # been received. Retain it until the terminal event or pipe failure.
             future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             self.pending[number] = (future, progress)
+            if request["op"] == "send":
+                self._send_id = number
             try:
                 self.proc.stdin.write(data)
                 # Once write() succeeds we own a real request. Keep the lock

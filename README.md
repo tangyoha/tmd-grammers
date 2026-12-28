@@ -134,11 +134,11 @@ Stop the downloader before inspecting pending operations. Keep the original data
 python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
-The 0.7.2 SDK and worker require the IPC v2 capability `publish_ticket`. Upgrade both with the matching application. Keep the current journal, download receipts and encrypted worker profile together. Restoring one older snapshot can invalidate send history.
+Since 0.7.2 the SDK and worker require the IPC v2 capability `publish_ticket`. Upgrade both with the matching application. Keep the current journal, download receipts and encrypted worker profile together. Restoring one older snapshot can invalidate send history.
 
 After binding a journal, assign its `ticket_handler` and call `await user.recover_tickets(journal)` before scanning. For durable tasks, `attempt.stage(db, ticket)` links the selected members to a new ticket and returns `True`. The handler `ticket_handler(db, ticket, unknown_ids)` runs in the receipt transaction, including at restart. Both callbacks run synchronously on the supplied connection. Neither may commit or perform network I/O. For temporary tasks, return `False` and update in-memory state in `attempt.settled(unknown_ids)` after commit.
 
-Preparation, uploading and definite rejections consume no attempts. The worker persists an armed record immediately before invoking Telegram, then persists the result before replying. A crash between those writes counts as one uncertain outcome, even if the RPC had yet to reach the network. An explicit `retry=True` may retry an identical single send with the same random ID, up to three uncertain outcomes. A changed request, incomplete album, missing linked record or unproven legacy history requires review. Recovery does not delete files. Cleanup needs a direct, complete, committed receipt in the same worker generation, with no earlier ambiguity.
+Preparation, staging uploads, rate limits and definite rejections consume no attempts. The worker saves an armed record immediately before calling Telegram and persists the result before replying. If it stops between those writes, delivery is uncertain. The **first uncertain outcome pauses the affected send for review**, including single messages and earlier `uncertain` journal entries. Neither restarting nor passing `retry=True` bypasses review. Partial album receipts and missing or conflicting evidence also require review.
 
 `--confirmed` records verified destination message IDs in member order. `--verified-absent` changes only the delivery journal. Multiple tasks may share the same operation. For TMD 3.0.3, stop the application and run `python -m module.recover_sends sessions/user-v2.db` to review paused and unfinished publications. This tool uses `Journal.recovery()` to commit a decision and the selected task's progress together without sending anything. After checking absence, only the original selection and content may be retried. Never clear a linked ticket by hand.
 
@@ -150,7 +150,7 @@ New `.sha256` and `.owner` receipts go in a single `.tdl-meta/` directory under 
 
 The worker reads a legacy receipt beside a file only when its central copy is absent. It leaves old receipts in place and refuses to bypass a damaged central receipt. Older workers cannot read the central directory. Before downgrading, stop the worker and restore the matching receipts beside each file, keeping their original names.
 
-In 0.6.1, cleanup after an upload requires a confirmed delivery and a matching local file identity proof (`.owner`) in addition to the original SHA-256. A missing proof, an identical replacement file, or a changed upload path keeps the file. Legacy downloads can still be verified without the new proof. Only a confirmed upload can reuse a receipt after a path change, and all other payload fields must match. Preserve the journal. If a legacy entry cannot be matched after a rename, first restore the original path.
+Uploads keep local files, including after a complete confirmation. The legacy `cleanup=True` argument reports retained member IDs in `retained`. The worker rejects the old `cleanup` command. It checks the file before uploading and verifies the length and SHA-256 of the actual uploaded bytes before publishing. A mismatch stops publication. Only a confirmed upload can reuse a receipt after a path change, and all other payload fields must match. Preserve the journal. If a legacy entry cannot be matched after a rename, first restore the original path.
 
 ### Forum topics
 

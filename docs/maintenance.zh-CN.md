@@ -15,7 +15,11 @@ IPC v2 握手请求 `send` 时也要请求 `publish_ticket`。每次启动使用
 | `send_status` | 同样接收票据和操作号。可跨代查验，查询当前待发票据时同时撤销内存中的发送资格。 |
 | `send_ack` | 同样接收票据和操作号。调用方完成结算后清除匹配记录，重复清除返回 `true`。 |
 
-活动发送或清理尚未结束时，准备、查询和清除命令返回 `busy`。取消请求发出后也要等到写任务结束。查询结果包含 `ticket`、`operation_id`、`state` 和 `started`。来源、权限、话题复查、上传暂存和限流等待期间保持 `prepared`。最终发布调用前先持久化 `armed`，失败就中止发布。此后 `started` 为真，表示可能已发布。即使管道断开，worker 也会尝试排空已启动的调用，先保存终态再应答。`result` 的 `ids` 按成员顺序排列，`null` 表示该成员未取得可靠回执。`error` 携带固定错误码和实际的 `started` 标志。`absent` 只表示本地没有记录，无法单独证明未投递。
+发送尚未结束时，准备、查询和清除命令返回 `busy`。在等待 `send_prepare` 时取消协程，SDK 会结算已准备的票据并停止，禁止继续发出 `send`。已派发 `send` 后取消时仍等待原请求的回执。异常断管时，若还有 `send` 在途，SDK 给引擎最多 25 秒排空并退出，包含最终发布调用的 20 秒等待和额外落盘时间。其他异常断管保留 3 秒的回收窗口。
+
+查询结果包含 `ticket`、`operation_id`、`state` 和 `started`。来源、权限、话题复查、上传暂存和限流等待期间保持 `prepared`。最终发布调用前先持久化 `armed`，失败就中止发布。此后 `started` 为真，表示可能已发布。引擎先保存终态再应答。`result` 的 `ids` 按成员顺序排列，`null` 表示该成员未取得可靠回执。`error` 携带固定错误码和实际的 `started` 标志。`absent` 只表示本地没有记录，无法单独证明未投递。
+
+SDK 对首次未知结果和历史 `uncertain` 记录都要求人工核对。旧票据的 `replayable` 字段仍参与完整性校验，不能授权重发。上传后始终保留本地文件。旧客户端要求 `cleanup` 能力时握手失败，直接提交该命令也会被拒绝。
 
 票据与 `client.lock` 同处用户配置目录。Unix 默认使用 `~/.telegram_media_downloader/default`，可由 `TMD_PROFILE_DIR` 指定。Windows 使用 `%USERPROFILE%\.telegram_media_downloader\default`。每张票据对应一个 `grammers-publish-<票据的 SHA-256>.dpapi` 文件，Unix 使用账户保险库，Windows 使用当前用户的 DPAPI。记录只含用户与绑定、票据、操作号、本轮随机标识、成员数和状态或回执。写入先同步同目录临时文件，再原子发布或替换。临时文件不能作为回执。链接、损坏、归属不符或写入失败时应保留现场核对。不要单独还原配置目录或应用账本的旧快照，合法的旧密文可能覆盖更新的发布证据。
 

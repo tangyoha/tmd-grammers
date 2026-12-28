@@ -299,10 +299,10 @@ fn check_source(
     Ok(media)
 }
 
-async fn verify_file(file: File, media: &Media, receipt: &str) -> Result<tokio::fs::File> {
+async fn verify_file(file: File, size: u64, receipt: &str) -> Result<tokio::fs::File> {
     use sha2::{Digest, Sha256};
     let mut input = tokio::fs::File::from_std(file);
-    if input.metadata().await.map_err(|_| "read_upload")?.len() != media.size {
+    if input.metadata().await.map_err(|_| "read_upload")?.len() != size {
         return Err("size_mismatch");
     }
     let mut buf = vec![0u8; 256 * 1024];
@@ -463,14 +463,14 @@ impl Account<'_> {
                 }
                 .ok_or("no_media")?;
                 upload::validate_size(meta.size, self.me.chat.premium)?;
-                let reader = verify_file(file, &meta, &local.sha256).await?;
-                verified.push((reader, meta, raw));
+                let reader = verify_file(file, meta.size, &local.sha256).await?;
+                verified.push((reader, meta, raw, &local.sha256));
             }
-            for ((member, (mut reader, meta, raw)), item) in
+            for ((member, (mut reader, meta, raw, receipt)), item) in
                 job.members.iter().zip(verified).zip(&mut items)
             {
                 let uploaded = self
-                    .upload(&mut reader, &meta, raw, |done| {
+                    .upload(&mut reader, &meta, raw, receipt, |done| {
                         progress(member.message_id, done, meta.size)
                     })
                     .await?;

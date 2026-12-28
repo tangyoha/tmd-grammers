@@ -61,8 +61,8 @@ pub(super) fn receipt(path: &Path, key: &str) -> PathBuf {
     path.with_file_name(format!(".tdl-{key}.sha256"))
 }
 
-// Keep the original 64-byte digest format. The separate, exclusive receipt
-// authorizes cleanup of just one published file, never an identical replacement.
+// Keep the original 64-byte digest format and separate per-file owner receipt.
+// Neither receipt authorizes deleting a download after upload.
 pub(super) fn owner_receipt(
     path: &Path,
     key: &str,
@@ -87,8 +87,7 @@ pub(super) fn record_owner(
     identity: [u8; 32],
 ) {
     let (marker, proof) = owner_receipt(path, key, digest, identity);
-    // A missing/unwritable marker means retain the file. Never overwrite an
-    // existing entry or make download completion depend on optional cleanup.
+    // Never overwrite an existing entry or make completion depend on the marker.
     if matches!(paths::regular(&marker), Ok(None))
         && let Ok(target) = receipts.target(&marker)
     {
@@ -276,7 +275,7 @@ impl Service<'_> {
             && let Ok(receipts) = self.root.receipts(true)
         {
             // Only a freshly published download can establish ownership. The
-            // verified-skip path must never issue or refresh a cleanup receipt.
+            // verified-skip path must never issue or refresh an owner receipt.
             let out = out.clone();
             let key = key.to_owned();
             let digest = digest.clone();

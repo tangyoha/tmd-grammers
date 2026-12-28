@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 from test_journal import Attempt, member, payload
 from tmd_grammers import Journal, SendUnknown, UserClient, UserError
+from tmd_grammers.protocol import PipeLost
+from tmd_grammers.publish import _attempt_seal
 from tmd_grammers.reconcile import inspect_delivery
 
 
@@ -52,6 +54,76 @@ class PublishTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         for table in ("publish_attempts", "publish_acks"):
             self.assertEqual(self.db.execute(f"SELECT * FROM {table}").fetchall(), [])
+
+    async def test_broken_pipe_allows_a_delayed_send_receipt_before_recovery(self):
+        peer = self.peer("late_receipt")
+        await peer.start()
+        connection = peer._connection
+        data = await peer.deliver(
+            self.journal, **upload(), attempt=self.attempt,
+            progress=lambda _: connection._fail(PipeLost("pipe_lost")),
+        )
+        self.assertEqual(connection.proc.returncode, 0)
+        self.assertEqual(data["ids"], [47])
+        self.assertEqual(self.calls("send"), 1)
+        self.assertEqual(self.attempt.count, 0)
+        self.check_idle()
+
+    async def test_task_cancellation_during_prepare_never_dispatches_send(self):
+        for mid, draining in ((8, False), (9, True)):
+            with self.subTest(draining=draining):
+                peer = self.peer("normal" if draining else "cancel_prepare")
+                await peer.start()
+                connection = peer._connection
+                waiting, release = asyncio.Event(), asyncio.Event()
+                drain = connection.proc.stdin.drain
+                submit = connection.submit
+
+                async def blocked():
+                    waiting.set()
+                    await release.wait()
+                    await drain()
+
+                async def submitted(*args, **kwargs):
+                    result = await submit(*args, **kwargs)
+                    waiting.set()
+                    return result
+
+                if draining:
+                    connection.proc.stdin.drain = blocked
+                else:
+                    connection.submit = submitted
+                sending = asyncio.create_task(
+                    peer.deliver(self.journal, **upload(mid), attempt=self.attempt)
+                )
+                await asyncio.wait_for(waiting.wait(), 5)
+                if draining and connection.pending:
+                    # Let any outstanding acknowledgement arrive before the
+                    # caller finishes draining the request.
+                    future, _ = next(iter(connection.pending.values()))
+                    self.assertTrue(await asyncio.wait_for(asyncio.shield(future), 5))
+                sending.cancel()
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(sending, 5)
+                self.assertEqual(self.calls("send"), 0)
+                self.assertEqual(self.journal.member_states(41, 93, [mid]), {mid: "ready"})
+                self.assertEqual(self.attempt.count, 0)
+                self.check_idle()
+                await peer.close()
+
+    async def test_task_cancellation_after_send_keeps_the_confirmation(self):
+        peer = self.peer("cancel_success")
+        started = asyncio.Event()
+        sending = asyncio.create_task(peer.deliver(
+            self.journal, **upload(), attempt=self.attempt, progress=lambda _: started.set()
+        ))
+        await asyncio.wait_for(started.wait(), 5)
+        sending.cancel()
+        self.assertEqual((await asyncio.wait_for(sending, 5))["ids"], [47])
+        self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "confirmed"})
+        self.assertEqual(self.attempt.count, 0)
+        self.check_idle()
 
     async def test_lost_terminal_and_preflight_responses_recover_without_debit(self):
         for mid, mode, error in (
@@ -120,28 +192,90 @@ class PublishTest(unittest.IsolatedAsyncioTestCase):
             {1: "confirmed", 2: "review", 3: "confirmed"},
         )
 
-    async def test_unknown_is_sticky_across_rejection_and_never_authorizes_cleanup(self):
+    async def test_first_unknown_blocks_all_retries_until_verified_absent(self):
         first = self.peer("error_send_unknown")
-        with self.assertRaises(SendUnknown):
+        with self.assertRaisesRegex(SendUnknown, "send_review"):
             await first.deliver(self.journal, **upload(), attempt=self.attempt)
         stored = self.db.execute("SELECT random_id FROM members").fetchone()
         await first.close()
-        for mode in ("refused", "error_flood_wait", "error_send_not_sent"):
-            peer = self.peer(mode)
-            with self.assertRaises(UserError):
-                await peer.deliver(
-                    self.journal, **upload(), retry=True, cleanup=True, attempt=self.attempt
-                )
-            self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "unknown"})
+        peer = self.peer()
+        for attempt in (self.attempt, None):
+            with self.assertRaisesRegex(UserError, "send_review"):
+                await peer.deliver(self.journal, **upload(), retry=True, attempt=attempt)
+            self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "review"})
             self.assertEqual(self.attempt.count, 1)
-            await peer.close()
-        data = await self.peer().deliver(
+            self.assertEqual(self.calls("send_prepare"), 1)
+        self.journal.reconcile(next(self.journal.unresolved())["operation"], verified_absent=True)
+        data = await peer.deliver(
             self.journal, **upload(), retry=True, cleanup=True, attempt=self.attempt
         )
         self.assertEqual(data["retained"], [9])
         self.assertEqual(self.calls("cleanup"), 0)
         self.assertEqual(self.db.execute("SELECT random_id FROM members").fetchone(), stored)
         self.assertEqual(self.attempt.count, 1)
+        self.check_idle()
+
+    async def test_legacy_uncertain_requires_review_offline_and_after_restart(self):
+        first = self.peer("error_send_unknown")
+        with self.assertRaises(SendUnknown):
+            await first.deliver(self.journal, **upload(), attempt=self.attempt)
+        await first.close()
+        # Simulate a 0.7.2 single with intact publish_history and one prior risk.
+        self.db.execute("UPDATE deliveries SET state='uncertain'")
+        self.assertTrue(inspect_delivery(self.db, 41, 41, 93, 9)["review"])
+        self.assertTrue(next(self.journal.unresolved())["review"])
+        self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "review"})
+        self.journal.close()
+        with closing(Journal(self.path)) as j:
+            j.bind(41, "a" * 64)
+            self.assertEqual(j.member_states(41, 93, [9]), {9: "review"})
+            peer = self.peer()
+            with self.assertRaisesRegex(UserError, "send_review"):
+                await peer.deliver(j, **upload(), retry=True)
+            self.assertEqual(self.calls("send_prepare"), 1)
+            self.assertEqual(j.db.execute("SELECT n FROM attempts").fetchone(), (1,))
+            j.reconcile(next(j.unresolved())["operation"], confirmed=[47])
+            self.assertTrue((await peer.deliver(j, **upload(), retry=True))["duplicate"])
+
+    async def test_proven_failures_remain_retryable_with_the_same_random_id(self):
+        for mid, mode in enumerate(("refused", "error_flood_wait", "error_send_not_sent"), 1):
+            first = self.peer(mode)
+            with self.assertRaises(UserError):
+                await first.deliver(self.journal, **upload(mid), attempt=self.attempt)
+            await first.close()
+            sql = "SELECT random_id FROM members WHERE source_id=?"
+            original = self.db.execute(sql, (mid,)).fetchone()
+            peer = self.peer()
+            data = await peer.deliver(self.journal, **upload(mid), retry=True, attempt=self.attempt)
+            self.assertEqual(data["ids"], [47])
+            self.assertEqual(self.db.execute(sql, (mid,)).fetchone(), original)
+            self.assertEqual(self.attempt.count, 0)
+            await peer.close()
+        self.check_idle()
+
+    async def test_recovering_legacy_retry_never_erases_an_earlier_unknown(self):
+        peer = self.peer("refused")
+        self.db.execute(
+            "CREATE TRIGGER stop BEFORE INSERT ON publish_acks BEGIN SELECT RAISE(ABORT, 'disk'); END"
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            await peer.deliver(self.journal, **upload(), attempt=self.attempt)
+        self.db.execute("DROP TRIGGER stop")
+        # Recreate the sealed 0.7.2 ticket of a second attempt interrupted
+        # after Rust saved the rejection but before SQLite could commit it.
+        self.db.execute("UPDATE attempts SET n=1")
+        self.db.execute("UPDATE publish_history SET risks=1")
+        history = self.db.execute("SELECT scope,seal,risks,guarded FROM publish_history").fetchone()
+        seal = _attempt_seal(peer, self.attempt.ticket, "linked", 1, 1, history)
+        self.db.execute("UPDATE publish_attempts SET replayable=1,seal=?", (seal,))
+        await peer.close()
+        fresh = self.peer()
+        await fresh.recover_tickets(self.journal)
+        self.assertEqual(self.attempt.count, 1)
+        self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "review"})
+        with self.assertRaisesRegex(UserError, "send_review"):
+            await fresh.deliver(self.journal, **upload(), retry=True)
+        self.assertEqual(self.calls("send"), 1)
         self.check_idle()
 
     async def test_unknown_content_or_selection_change_freezes_only_affected_send(self):
@@ -180,10 +314,9 @@ class PublishTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_cutoff_survives_a_new_task_and_manual_confirmation(self):
         peer = self.peer("error_random_id_duplicate")
-        for risk in range(1, 4):
-            with self.assertRaises(SendUnknown):
-                await peer.deliver(self.journal, **upload(), retry=True, attempt=self.attempt)
-            self.assertEqual(self.attempt.count, risk)
+        with self.assertRaisesRegex(SendUnknown, "send_review"):
+            await peer.deliver(self.journal, **upload(), retry=True, attempt=self.attempt)
+        self.assertEqual(self.attempt.count, 1)
         with self.assertRaisesRegex(UserError, "send_review"):
             await peer.deliver(self.journal, **upload(), retry=True)
         row = inspect_delivery(self.db, 41, 41, 93, 9)
@@ -192,7 +325,7 @@ class PublishTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             (await peer.deliver(self.journal, **upload(), retry=True, cleanup=True))["duplicate"]
         )
-        self.assertEqual(self.calls("send"), 3)
+        self.assertEqual(self.calls("send"), 1)
         self.assertEqual(self.calls("cleanup"), 0)
         self.check_idle()
 
@@ -302,12 +435,12 @@ class PublishTest(unittest.IsolatedAsyncioTestCase):
             await fresh.recover_tickets(self.journal)
             self.assertEqual(self.attempt.count, prior)
             self.assertEqual(
-                self.journal.member_states(41, 93, [mid]), {mid: "unknown" if prior else "rejected"}
+                self.journal.member_states(41, 93, [mid]), {mid: "review" if prior else "rejected"}
             )
             self.check_idle()
             await fresh.close()
 
-    async def test_untracked_recovery_protects_only_the_affected_route(self):
+    async def test_untracked_recovery_keeps_uploads_on_all_routes(self):
         with self.assertRaisesRegex(RuntimeError, "recovery_transaction_required"):
             self.journal.retain_untracked(41, 93, [9])
         with self.journal.recovery():
@@ -324,8 +457,8 @@ class PublishTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(held["retained"], [9])
             self.assertEqual(self.calls("cleanup"), 0)
             free = await peer.deliver(j, **dict(upload(), target="94"), cleanup=True)
-            self.assertEqual(free["retained"], [])
-            self.assertEqual(self.calls("cleanup"), 1)
+            self.assertEqual(free["retained"], [9])
+            self.assertEqual(self.calls("cleanup"), 0)
 
 
 class RecoveryGuardsTest(unittest.IsolatedAsyncioTestCase):
@@ -391,14 +524,15 @@ class RecoveryGuardsTest(unittest.IsolatedAsyncioTestCase):
                 job = dict(payload(), mode="forward")
                 item = job["members"][0]
                 item.update(text="", edit_date=1700000000, source_digest="c" * 64)
-                for _ in range(2):
-                    with self.assertRaises(SendUnknown):
-                        await client.deliver(j, **job, retry=True)
+                with self.assertRaises(SendUnknown):
+                    await client.deliver(j, **job, retry=True)
+                tracked = inspect_delivery(j.db, 41, 41, 93, 9)["operation"]
+                j.reconcile(tracked, verified_absent=True)
                 item["source_digest"] = "d" * 64
                 with self.assertRaisesRegex(UserError, "send_review"):
                     await client.deliver(j, **job, retry=True)
                 self.assertEqual(
-                    (Path(tmp) / "synthetic.log").read_text().splitlines().count("send"), 2
+                    (Path(tmp) / "synthetic.log").read_text().splitlines().count("send"), 1
                 )
                 item.update(message_id=10, source_digest=None)
                 with self.assertRaises(SendUnknown):
@@ -406,7 +540,6 @@ class RecoveryGuardsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(j.member_states(41, 93, [9, 10]), {9: "review", 10: "review"})
                 # A stored proof permits an exact manual retry. A
                 # missing proof, including a legacy forward, cannot be restored.
-                tracked = inspect_delivery(j.db, 41, 41, 93, 9)["operation"]
                 j.reconcile(tracked, verified_absent=True)
                 missing = inspect_delivery(j.db, 41, 41, 93, 10)["operation"]
                 legacy = dict(payload(), mode="forward")
@@ -447,6 +580,6 @@ class RecoveryGuardsTest(unittest.IsolatedAsyncioTestCase):
                 async with other:
                     await other.recover_tickets(restored)
                     await other.recover_tickets(restored)
-                self.assertEqual(restored.member_states(41, 93, [9]), {9: "unknown"})
+                self.assertEqual(restored.member_states(41, 93, [9]), {9: "review"})
                 self.assertEqual(restored.db.execute("SELECT risks FROM publish_history").fetchall(), [(1,)])
                 self.assertEqual((Path(tmp) / "synthetic.log").read_text().splitlines().count("send"), 1)

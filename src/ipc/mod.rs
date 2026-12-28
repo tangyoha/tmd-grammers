@@ -77,7 +77,6 @@ enum Command {
     Send(publish::Ticket),
     SendStatus(publish::Ticket),
     SendAck(publish::Ticket),
-    Cleanup(delivery::Cleanup),
 }
 
 struct Service<'a> {
@@ -141,11 +140,6 @@ impl Service<'_> {
             },
             Command::Download(job) => self.download(id, job, cancel).await,
             Command::Send(ticket) => self.send(id, ticket, cancel).await,
-            Command::Cleanup(job) => tokio::select! {
-                biased;
-                result=self.cleanup(job)=>result,
-                _=cancel=>Err("cancelled"),
-            },
             _ => Err("invalid_command"),
         };
         (id, result)
@@ -212,10 +206,6 @@ impl Service<'_> {
                                 self.out.finish(id,result).await?;
                             }
                             cmd=>{
-                                if matches!(cmd,Command::Cleanup(_)) && self.tickets.waiting(){
-                                    self.out.finish(id,Err("busy")).await?;
-                                    continue
-                                }
                                 let Some(cancel)=activity.admit(id,&cmd) else{
                                     self.out.finish(id,Err("busy")).await?;
                                     continue
@@ -262,7 +252,7 @@ impl Activity {
         let (kind, limit) = match cmd {
             Command::Read(_) => (Kind::Read, 4),
             Command::Download(_) => (Kind::Download, self.slots()),
-            Command::Send(_) | Command::Cleanup(_) => (Kind::Write, 1),
+            Command::Send(_) => (Kind::Write, 1),
             _ => return None,
         };
         if self.active.values().filter(|(k, _)| *k == kind).count() >= limit {

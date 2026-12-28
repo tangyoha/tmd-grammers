@@ -144,6 +144,10 @@ for line in sys.stdin.buffer:
         if active:
             if mode == "stop_send":
                 finish("send_rejected", target=active)
+            elif mode == "cancel_prepare":
+                reply(active, True)
+            elif mode == "cancel_success":
+                finish({"ids": [47]}, target=active)
             else:
                 reply(active, "cancelled", "error")
             active = None
@@ -233,6 +237,9 @@ for line in sys.stdin.buffer:
         save("prepared", False)
         if mode == "exit_prepared":
             sys.exit(9)
+        if mode == "cancel_prepare":
+            active = number
+            continue
         reply(number, True)
     elif op == "send_status":
         path = root / args["ticket"]
@@ -275,10 +282,18 @@ for line in sys.stdin.buffer:
         if mode == "missing_receipt":
             finish({})
             continue
-        if mode == "stop_send":
+        if mode in ("stop_send", "cancel_success"):
             active = number
             reply(number, {"message_id": 9, "bytes": 1, "total": 4}, "progress")
             continue
+        if mode == "late_receipt":
+            import time
+
+            reply(number, {"message_id": 9, "bytes": 1, "total": 4}, "progress")
+            sys.stdin.buffer.read()
+            time.sleep(3.2)  # Longer than the ordinary failed-pipe grace.
+            save("result", True, ids=[47])
+            sys.exit(0)
         if mode == "uncertain":
             sys.exit(9)
         if mode == "exit_result":
@@ -295,7 +310,5 @@ for line in sys.stdin.buffer:
             finish({"ids": [47, None]})
         else:
             finish({"ids": [47]})
-    elif op == "cleanup":
-        reply(number, True)
     else:
         raise ValueError("unknown operation")

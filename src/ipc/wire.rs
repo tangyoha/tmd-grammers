@@ -28,7 +28,6 @@ pub const CAPS: &[&str] = &[
     "status",
     "send",
     "publish_ticket",
-    "cleanup",
 ];
 
 #[derive(Deserialize)]
@@ -326,7 +325,7 @@ mod tests {
         h.expected_binding = Some(binding(12, 3));
         h.validate(12, 3).unwrap();
         assert_eq!(h.validate(12, 4), Err("account_mismatch"));
-        h.require.push("absent".into());
+        h.require.push("cleanup".into());
         assert_eq!(h.validate(12, 3), Err("missing_capability"));
         h.v = 1;
         assert_eq!(h.validate(12, 3), Err("protocol_version"));

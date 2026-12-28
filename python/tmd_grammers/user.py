@@ -394,6 +394,9 @@ class UserClient:
         prepare=None,
         before_write=None,
     ):
+        # A late prepare acknowledgement must never turn cancellation into
+        # permission to send. Actual writes still need their terminal result.
+        keep_reply = write and request["op"] != "send_prepare"
         for attempt in range(2):
             if cancelled and cancelled():
                 raise DownloadCancelled("cancelled")
@@ -437,7 +440,7 @@ class UserClient:
                             or (cancelled and cancelled())
                             or (paused and paused())
                         ):
-                            return await c.cancel(number, future, propagate=not write)
+                            return await c.cancel(number, future, propagate=not keep_reply)
                         if timeout and now - started >= timeout:
                             try:
                                 return await c.cancel(number, future)
@@ -472,10 +475,10 @@ class UserClient:
                 except asyncio.CancelledError:
                     try:
                         result = await c.cancel(number, future)
-                        if write:
+                        if keep_reply:
                             return result
                     except UserError as error:
-                        if write or str(error) in _FATAL:
+                        if keep_reply or str(error) in _FATAL:
                             raise
                     raise
                 finally:
@@ -486,7 +489,7 @@ class UserClient:
                         except asyncio.CancelledError:
                             # Once a write has a terminal result, cancellation
                             # during ping cleanup must not replace its receipt.
-                            if not write or not future.done():
+                            if not keep_reply or not future.done():
                                 raise
             except PipeLost as exc:
                 if write:
@@ -875,7 +878,10 @@ class UserClient:
         retry=False,
         attempt=None,
     ):
-        """Stage without charging. Retry only an exact, unresolved single send.
+        """Stage without charging. Ambiguous sends require manual review.
+
+        Uploads always keep their local files. The legacy cleanup=True option
+        reports retained member IDs without requesting file deletion.
 
         A task's synchronous attempt.stage(db, ticket) links its members to this
         ticket. Returning True requires a journal.ticket_handler(db, ticket,
@@ -903,45 +909,14 @@ class UserClient:
             reply=reply,
         )
         async with self._writes:
-            key, ids, duplicate, writer = await publish(
+            key, ids, duplicate = await publish(
                 self, journal, payload, source_topic, retry, attempt, cancelled, progress
             )
-            retained = []
-            if cleanup is True and mode == "upload":
-                def guard():
-                    if (
-                        writer is None or self._connection is not writer
-                        or self._closed.is_set() or (cancelled and cancelled())
-                        or not journal.matches_original(key, payload) or journal._retained(key)
-                    ):
-                        raise UserError("cleanup_cancelled")
-
-                original = writer is not None and not journal._retained(key)
-                for m in payload["members"]:
-                    if not original or (cancelled and cancelled()):
-                        retained.append(m["message_id"])
-                        continue
-                    try:
-                        item = dict(
-                            peer=source,
-                            message_id=m["message_id"],
-                            media_id=m["media_id"],
-                            size=m["size"],
-                            path=m["file"]["path"],
-                        )
-                        ack = await self._call(
-                            {
-                                "op": "cleanup",
-                                "args": {"item": item, "sha256": m["file"]["sha256"]},
-                            },
-                            write=True,
-                            before_write=guard,
-                            timeout=None,
-                        )
-                        if ack is not True:
-                            retained.append(m["message_id"])
-                    except (UserError, DownloadCancelled, OSError):
-                        retained.append(m["message_id"])
+            retained = (
+                [m["message_id"] for m in payload["members"]]
+                if cleanup is True and mode == "upload"
+                else []
+            )
             return dict(
                 operation_id=key, ids=ids, duplicate=duplicate, retained=retained
             )

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from tmd_grammers import DownloadCancelled, SendUnknown, UserClient, UserError
 from tmd_grammers.protocol import Connection, PipeLost, _finish, decimal
@@ -42,6 +42,28 @@ class CheckedLoop(unittest.IsolatedAsyncioTestCase):
 
 
 class CancellationTests(CheckedLoop):
+    async def test_failed_pipe_grace_extends_only_for_an_outstanding_send(self):
+        for op, seconds in (("send_prepare", 3), ("status", 3), ("send", 25)):
+            with self.subTest(op=op):
+                connection = Connection()
+                connection.proc = SimpleNamespace(
+                    returncode=None,
+                    stdin=SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock()),
+                    stdout=SimpleNamespace(read=AsyncMock(return_value=b"")),
+                    wait=AsyncMock(),
+                )
+                await connection.submit({"op": op})
+
+                async def timeout(operation, delay):
+                    operation.close()
+                    self.assertEqual(delay, seconds)
+                    raise asyncio.TimeoutError
+
+                with patch("asyncio.wait_for", timeout), patch("tmd_grammers.protocol.reap") as reap:
+                    connection._fail(PipeLost("test"))
+                    await connection._reaper
+                    reap.assert_awaited_once_with(connection.proc)
+
     async def interrupt(self, run, outcome=None):
         started, release = asyncio.Event(), asyncio.Event()
 

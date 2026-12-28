@@ -149,12 +149,13 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SendUnknown):
             self.journal.begin(payload(), retry=True)
 
-    async def test_deliver_repeats_an_unknown_send_only_on_request(self):
+    async def test_deliver_never_repeats_an_armed_send_without_a_receipt(self):
         client = self.client("uncertain")
-        for retry, sends in ((False, 1), (False, 1), (True, 2)):
-            with self.assertRaises(SendUnknown):
+        for retry in (False, False, True):
+            with self.assertRaises(UserError):
                 await client.deliver(self.journal, **payload(), retry=retry)
-            self.assertEqual(self.log.read_text().splitlines().count("send"), sends)
+            self.assertEqual(self.log.read_text().splitlines().count("send"), 1)
+            self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "review"})
 
     def client(self, mode):
         client = UserClient(self.root, user_id=41)
@@ -277,29 +278,19 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         m["file"]["path"] = "new/a"
         self.assertEqual(self.journal.begin(p), (op, None, [12]))
 
-    async def test_receipt_before_cleanup_and_failed_cleanup_is_safe(self):
+    async def test_legacy_cleanup_request_keeps_fresh_and_duplicate_uploads(self):
         client = self.client("normal")
         p = payload()
         p["mode"] = "upload"
         p["members"][0]["file"] = {"path": "clip.mp4", "sha256": "0" * 64}
-        calls = []
-
-        original = client._call
-
-        async def confirm(request, **options):
-            calls.append(request["op"])
-            if request["op"] == "cleanup":
-                self.assertEqual(list(self.journal.unresolved()), [])
-                raise UserError("sha256_mismatch")
-            return await original(request, **options)
-
-        client._call = confirm
-        result = await client.deliver(self.journal, cleanup=True, **p)
-        self.assertEqual(calls, ["send_prepare", "send", "send_status", "send_ack", "cleanup"])
-        self.assertEqual(result["retained"], [9])
-        self.assertEqual(result["ids"], [47])
-        self.assertTrue((await client.deliver(self.journal, cleanup=True, **p))["duplicate"])
-        self.assertEqual(calls.count("cleanup"), 1)
+        for duplicate in (False, True):
+            result = await client.deliver(self.journal, cleanup=True, **p)
+            self.assertEqual(result["retained"], [9])
+            self.assertEqual(result["ids"], [47])
+            self.assertEqual(result["duplicate"], duplicate)
+        self.assertEqual(list(self.journal.unresolved()), [])
+        self.assertNotIn("cleanup", self.log.read_text())
+        self.assertNotIn("cleanup", protocol.CAPS)
 
     async def test_lost_response_is_frozen_even_when_the_source_is_edited(self):
         client = self.client("uncertain")
@@ -665,7 +656,7 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
         attempt = Attempt(self.journal)
         mid = 0
         for mode, error, state, total in (
-            ("error_send_unknown", SendUnknown, "unknown", 1),
+            ("error_send_unknown", SendUnknown, "review", 1),
             ("error_flood_wait", UserError, "ready", 1),
             ("error_send_not_sent", UserError, "ready", 1),
             ("error_send_cancelled", DownloadCancelled, "ready", 1),
@@ -677,14 +668,14 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             ("error_rpc_bad_request", UserError, "rejected", 1),
             ("error_random", UserError, "rejected", 1),
             ("error_missing_file", UserError, "rejected", 1),
-            ("error_timeout", SendUnknown, "unknown", 2),
-            ("error_random_id_duplicate", SendUnknown, "unknown", 3),
-            ("global_flood", UserError, "unknown", 4),
-            ("error_new_code", SendUnknown, "unknown", 5),
-            ("error_session", SendUnknown, "unknown", 6),
-            ("error_rpc", SendUnknown, "unknown", 7),
-            ("error_invalid_io", SendUnknown, "unknown", 8),
-            ("error_dc_auth", SendUnknown, "unknown", 9),
+            ("error_timeout", SendUnknown, "review", 2),
+            ("error_random_id_duplicate", SendUnknown, "review", 3),
+            ("global_flood", UserError, "review", 4),
+            ("error_new_code", SendUnknown, "review", 5),
+            ("error_session", SendUnknown, "review", 6),
+            ("error_rpc", SendUnknown, "review", 7),
+            ("error_invalid_io", SendUnknown, "review", 8),
+            ("error_dc_auth", SendUnknown, "review", 9),
         ):
             with self.subTest(mode=mode):
                 client = self.client(mode)
@@ -706,7 +697,7 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.journal.member_states(41, 93, [mid])[mid], state)
                 self.assertEqual(attempt.count, total)
                 if mode != "global_flood":
-                    self.assertEqual(attempt.commits[-1], {mid} if state == "unknown" else set())
+                    self.assertEqual(attempt.commits[-1], {mid} if state == "review" else set())
                 await client.close()
 
     async def test_settlement_failure_rolls_back_and_restarts_only_accounting(self):

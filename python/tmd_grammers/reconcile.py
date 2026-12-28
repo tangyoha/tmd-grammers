@@ -65,8 +65,7 @@ def inspect_delivery(db, account, source, target, message, *, topic=None, reply=
         state = "pending"
         flags["active"] = True
     elif state in ("uncertain", "review", "unknown"):
-        if state != "uncertain" or not recorded("publish_history", "operation", key):
-            flags["review"] = True
+        flags["review"] = True
         state = "unknown"
     elif state == "pending" or (
         state in ("ready", "rejected") and reason != "manually_verified_absent"

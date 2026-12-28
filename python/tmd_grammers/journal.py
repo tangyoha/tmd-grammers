@@ -222,7 +222,7 @@ class Journal:
             # Without its original proof even a legacy 'ready' is unsafe to replay.
             self.db.execute(
                 "UPDATE deliveries SET state='review',reason=COALESCE(reason,'interrupted') "
-                "WHERE state IN ('pending','unknown') OR (state IN ('ready','rejected','uncertain') "
+                "WHERE state IN ('pending','unknown','uncertain') OR (state IN ('ready','rejected') "
                 "AND (reason IS NOT 'manually_verified_absent' OR mode='forward') AND NOT EXISTS "
                 "(SELECT 1 FROM publish_history h WHERE h.operation=deliveries.operation))"
             )
@@ -250,13 +250,6 @@ class Journal:
             (operation,),
         ).fetchall()
 
-    def matches_original(self, operation, payload):
-        """Cleanup must never follow a confirmed receipt to a different path."""
-        return self.db.execute(
-            "SELECT 1 FROM deliveries WHERE operation=? AND fingerprint=? AND state='confirmed'",
-            (operation, _digest(payload)),
-        ).fetchone() is not None
-
     def retain_untracked(self, source, target, ids, *, topic=None, reply=None):
         """Remember a manually cleared legacy task that had no delivery intent."""
         if not self._lease or not self.db.in_transaction:
@@ -265,14 +258,6 @@ class Journal:
             "INSERT OR IGNORE INTO publish_retained VALUES(?,?,?,?,?)",
             ((str(source), str(target), topic or 0, reply or 0, mid) for mid in ids),
         )
-
-    def _retained(self, key):
-        return self.db.execute(
-            "SELECT 1 FROM deliveries d JOIN members m USING(operation) "
-            "JOIN publish_retained r ON r.source=d.source AND r.target=d.target "
-            "AND r.topic=COALESCE(d.topic,0) AND r.reply=COALESCE(d.reply,0) "
-            "AND r.source_id=m.source_id WHERE d.operation=? LIMIT 1", (key,),
-        ).fetchone() is not None
 
     def _seal(self, key, scope):
         row = self.db.execute(
@@ -404,8 +389,8 @@ class Journal:
                     f"SELECT d.operation,d.state {_ON_ROUTE}", _on_route(payload, mid)
                 )
                 for op, state in overlaps:
-                    if state in ("review", "unknown", "publishing") or (
-                        state in ("uncertain", "ready", "rejected") and op != key
+                    if state in ("review", "unknown", "uncertain", "publishing") or (
+                        state in ("ready", "rejected") and op != key
                     ):
                         raise UserError("send_review")
         row = self.db.execute(
@@ -413,19 +398,15 @@ class Journal:
             (key,),
         ).fetchone()
         if row:
-            retry_unknown = row[1] == "uncertain" and retry
             history = self.db.execute(
                 "SELECT scope,seal,risks,guarded FROM publish_history WHERE operation=?", (key,)
             ).fetchone()
             guarded = row[1] in ("ready", "rejected") and history and history[3]
             stored = self._members(key)
-            if (retry_unknown or guarded) and (
-                not history or (history[0] and scope != history[0])
+            if guarded and (
+                (history[0] and scope != history[0])
                 or (payload["mode"] == "forward" and not history[0])
                 or history[1] != self._seal(key, history[0])
-                or (retry_unknown and (
-                    not scope or not 0 < history[2] < 3 or len(members) != 1 or group is not None
-                ))
                 or row[0] != fingerprint or any(r[2] is not None for r in stored)
                 or self.db.execute(
                     "SELECT 1 FROM receipt_evidence WHERE operation=?", (key,)
@@ -452,7 +433,7 @@ class Journal:
                 return key, None, ids
             if row[1] == "rejected" and not (guarded and retry):
                 raise UserError("send_rejected")
-            if (row[1] != "ready" and not (retry_unknown or (guarded and retry))) or row[2] == "malformed":
+            if (row[1] != "ready" and not (guarded and retry)) or row[2] == "malformed":
                 raise SendUnknown("send_unknown")
             self.db.execute(
                 "UPDATE deliveries SET state='pending',reason=NULL,updated=? WHERE operation=?",
@@ -531,7 +512,7 @@ class Journal:
             elif rows:
                 state = rows[0][0]
                 found[mid] = {
-                    "publishing": "pending", "uncertain": "unknown", "unknown": "review",
+                    "publishing": "pending", "uncertain": "review", "unknown": "review",
                 }.get(state, state)
             elif self.db.execute(
                 "SELECT 1 FROM withdrawn w LEFT JOIN publish_parked p USING(random_id) "
@@ -608,8 +589,7 @@ class Journal:
                 flags["active"] = True
                 state = "pending"
             if state in ("review", "uncertain", "unknown"):
-                if state != "uncertain":
-                    flags["review"] = True
+                flags["review"] = True
                 state = "unknown"
             yield dict(
                 **flags,
