@@ -5,7 +5,7 @@ import re
 
 from .client import DownloadCancelled
 from .journal import _digest, _valid_ids
-from .protocol import SendUnknown, UserError, checked_code
+from .protocol import SendUnknown, UserError, _finish, checked_code
 
 # The only definite outcomes of the final RPC in delivery_error(). Preflight
 # errors have started=false and need no inference from an exception string.
@@ -244,6 +244,10 @@ async def publish(client, journal, payload, source_topic, retry, attempt, cancel
     staged = False
 
     def check():
+        # A cancelled batch may have consumed the previous send's receipt.
+        # It must not start another send in the same task.
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
         _check(client, journal, connection)
         if cancelled and cancelled():
             raise DownloadCancelled("cancelled")
@@ -311,13 +315,18 @@ async def publish(client, journal, payload, source_topic, retry, attempt, cancel
             raise
         failure = exc
 
-    ids, unknown, code, state = await _collect(
-        client, journal, ticket, key, receipt=receipt, attempt=attempt
+    # Settle this ticket even when cancelled. Recovery of older tickets at
+    # the start of publish stays cancellable before any new work is staged.
+    outcome, interrupted = await _finish(
+        _collect(client, journal, ticket, key, receipt=receipt, attempt=attempt)
     )
+    ids, unknown, code, state = outcome
     if state == "confirmed":
         return key, ids, False
     if isinstance(failure, asyncio.CancelledError):
         raise failure
+    if interrupted:
+        raise asyncio.CancelledError
     if unknown:
         raise SendUnknown("send_review")
     if code in ("send_cancelled", "cancelled"):

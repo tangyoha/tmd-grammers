@@ -394,9 +394,9 @@ class UserClient:
         prepare=None,
         before_write=None,
     ):
-        # A late prepare acknowledgement must never turn cancellation into
-        # permission to send. Actual writes still need their terminal result.
-        keep_reply = write and request["op"] != "send_prepare"
+        # An old receipt or a late prepare reply must never authorize a new
+        # send after cancellation. Only the actual send needs its terminal reply.
+        keep_reply = write and request["op"] == "send"
         for attempt in range(2):
             if cancelled and cancelled():
                 raise DownloadCancelled("cancelled")
@@ -440,7 +440,10 @@ class UserClient:
                             or (cancelled and cancelled())
                             or (paused and paused())
                         ):
-                            return await c.cancel(number, future, propagate=not keep_reply)
+                            reply = await c.cancel(number, future, propagate=not keep_reply)
+                            if request["op"] == "send_prepare":
+                                raise DownloadCancelled("cancelled")
+                            return reply
                         if timeout and now - started >= timeout:
                             try:
                                 return await c.cancel(number, future)

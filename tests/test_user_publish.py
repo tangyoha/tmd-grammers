@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_journal import Attempt, member, payload
-from tmd_grammers import Journal, SendUnknown, UserClient, UserError
+from tmd_grammers import DownloadCancelled, Journal, SendUnknown, UserClient, UserError
 from tmd_grammers.protocol import PipeLost
 from tmd_grammers.publish import _attempt_seal
 from tmd_grammers.reconcile import inspect_delivery
@@ -111,6 +111,98 @@ class PublishTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.attempt.count, 0)
                 self.check_idle()
                 await peer.close()
+
+    async def cancel_on_reply(self, peer, mid, op, *, batch=False):
+        """Deliver cancellation while the reply is ready but drain is still blocked."""
+        await peer.start()
+        connection = peer._connection
+        drain = connection.proc.stdin.drain
+        waiting, release = asyncio.Event(), asyncio.Event()
+        submit = connection.submit
+
+        async def submitting(request, *args, **kwargs):
+            if request["op"] == op:
+                connection.proc.stdin.drain = slow_drain
+            return await submit(request, *args, **kwargs)
+
+        async def slow_drain():
+            connection.proc.stdin.drain = drain
+            if connection.pending:
+                future, _ = next(iter(connection.pending.values()))
+                await asyncio.shield(future)
+            waiting.set()
+            await release.wait()
+            await drain()
+
+        async def deliver():
+            result = await peer.deliver(self.journal, **upload(mid))
+            if batch:
+                # The caller consumes the first receipt and moves to the next
+                # message in the same task. Its cancellation is still pending.
+                self.assertTrue(asyncio.current_task().cancelling())
+                with self.assertRaises(asyncio.CancelledError):
+                    await peer.deliver(self.journal, **upload(mid + 10))
+            return result
+
+        with patch.object(connection, "submit", submitting):
+            sending = asyncio.create_task(deliver())
+            try:
+                await asyncio.wait_for(waiting.wait(), 5)
+                sending.cancel()
+            finally:
+                release.set()
+            return await asyncio.wait_for(sending, 5)
+
+    async def test_cancel_old_control_reply_cannot_start_a_new_message(self):
+        for mid, mode, op in ((9, "exit_ack", "send_ack"), (11, "wrong_ticket", "send_status")):
+            with self.subTest(op=op):
+                peer = self.peer(mode)
+                if mode == "exit_ack":
+                    await peer.deliver(self.journal, **upload(mid))
+                else:
+                    with self.assertRaisesRegex(UserError, "send_review"):
+                        await peer.deliver(self.journal, **upload(mid))
+                await peer.close()
+                fresh = self.peer()
+                sends, prepared = self.calls("send"), self.calls("send_prepare")
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.cancel_on_reply(fresh, mid + 1, op)
+                await fresh.recover_tickets(self.journal)
+                self.assertEqual((self.calls("send"), self.calls("send_prepare")), (sends, prepared))
+                self.assertEqual(self.journal.member_states(41, 93, [mid, mid + 1]), {mid: "confirmed"})
+                self.check_idle()
+                await fresh.close()
+
+    async def test_cancel_while_settling_this_send_keeps_the_receipt(self):
+        for mid, op in ((9, "send_status"), (10, "send_ack")):
+            with self.subTest(op=op):
+                peer = self.peer()
+                result = await self.cancel_on_reply(peer, mid, op, batch=True)
+                self.assertEqual(result["ids"], [47])
+                self.assertEqual(self.journal.member_states(41, 93, [mid]), {mid: "confirmed"})
+                self.check_idle()
+                await peer.close()
+
+    async def test_one_cancellation_signal_during_prepare_stops_publication(self):
+        peer = self.peer("cancel_prepare")
+        signalled = False
+
+        def cancel_once():
+            nonlocal signalled
+            if not signalled and (self.root / "synthetic.log").exists() and self.calls("send_prepare"):
+                signalled = True
+                return True
+            return False
+
+        with self.assertRaises(DownloadCancelled):
+            await asyncio.wait_for(
+                peer.deliver(self.journal, **upload(), cancelled=cancel_once, attempt=self.attempt), 5
+            )
+        self.assertTrue(signalled)
+        self.assertEqual(self.calls("send"), 0)
+        self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "ready"})
+        self.assertEqual(self.attempt.count, 0)
+        self.check_idle()
 
     async def test_task_cancellation_after_send_keeps_the_confirmation(self):
         peer = self.peer("cancel_success")
