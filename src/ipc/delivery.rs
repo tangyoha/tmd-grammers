@@ -81,13 +81,12 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn legacy_cleanup_is_rejected_even_with_valid_download_receipts() {
-        let tmp = std::env::temp_dir().join(format!("tmd-owner-{}", getrandom::u64().unwrap()));
+    fn upload_requires_the_exact_user_media_and_download_digest() {
+        let tmp = std::env::temp_dir().join(format!("tmd-upload-{}", getrandom::u64().unwrap()));
         let profile = tmp.join("profile");
-        let media = tmp.join("media");
         fs::create_dir_all(&profile).unwrap();
         {
-            let root = paths::Root::open(&media, &profile).unwrap();
+            let root = paths::Root::open(&tmp.join("media"), &profile).unwrap();
             let item = Item {
                 peer: "-1001234567890".into(),
                 message_id: 12,
@@ -98,69 +97,13 @@ mod tests {
             let out = root.output(&item.path, true).unwrap();
             let key = item.key(55, out.stable()).unwrap();
             let sha256 = format!("{:x}", Sha256::digest(b"data"));
-            let receipts = root.receipts(true).unwrap();
-            fs::write(&out.path, b"data").unwrap();
-            let identity =
-                tdl_rust::transfer::file_identity(&File::open(&out.path).unwrap()).unwrap();
-            let legacy_hash = download::receipt(&out.path, &key);
-            let (legacy_owner, _) = download::owner_receipt(&out.path, &key, &sha256, identity);
-            let central_hash = receipts.target(&legacy_hash).unwrap();
-            let central_owner = receipts.target(&legacy_owner).unwrap();
-            fs::write(&central_hash, &sha256).unwrap();
-            download::record_owner(&receipts, &out.path, &key, &sha256, identity);
-            assert_eq!(fs::read_dir(media.join(".tdl-meta")).unwrap().count(), 2);
-            assert_eq!(fs::read_dir(media.join("chat/month")).unwrap().count(), 1);
-            assert!(root.local(55, &item, &sha256).is_ok());
-
-            // Even a well-formed legacy request with a matching digest and
-            // owner receipt must fail before the command can be dispatched.
-            let request = json!({"op":"cleanup","args":{"item":item,"sha256":sha256}});
-            assert!(serde_json::from_value::<super::super::Command>(request).is_err());
-            assert_eq!(fs::read(&out.path).unwrap(), b"data");
-            assert!(central_owner.exists());
-
-            // Verification still works with either layout. A damaged
-            // central digest must not be bypassed using a legacy copy.
-            fs::rename(&central_hash, &legacy_hash).unwrap();
-            fs::rename(&central_owner, &legacy_owner).unwrap();
-            assert!(root.local(55, &item, &sha256).is_ok());
-            fs::write(central_hash, "0".repeat(64)).unwrap();
-            assert_eq!(
-                root.local(55, &item, &sha256).unwrap_err(),
-                "sha256_mismatch"
-            );
-            assert_eq!(fs::read(&out.path).unwrap(), b"data");
-        }
-        fs::remove_dir_all(tmp).unwrap();
-    }
-
-    #[test]
-    fn upload_requires_the_exact_user_media_and_download_digest() {
-        let tmp = std::env::temp_dir().join(format!(
-            "tmd-v2-receipt-{}-{}",
-            std::process::id(),
-            getrandom::u64().unwrap()
-        ));
-        let profile = tmp.join("profile");
-        fs::create_dir_all(&profile).unwrap();
-        {
-            let root = paths::Root::open(&tmp.join("media"), &profile).unwrap();
-            let item = Item {
-                peer: "-1001234567890".into(),
-                message_id: 12,
-                media_id: "document:42".into(),
-                size: 4,
-                path: "chat/item.bin".into(),
-            };
-            let out = root.output(&item.path, true).unwrap();
-            let key = item.key(55, out.stable()).unwrap();
-            let sha256 = format!("{:x}", Sha256::digest(b"data"));
             fs::write(&out.path, b"data").unwrap();
             assert_eq!(
                 root.local(55, &item, &sha256).unwrap_err(),
                 "missing_receipt"
             );
-            fs::write(download::receipt(&out.path, &key), &sha256).unwrap();
+            let legacy = download::receipt(&out.path, &key);
+            fs::write(&legacy, &sha256).unwrap();
             assert!(root.local(55, &item, &sha256).is_ok());
             assert_eq!(
                 root.local(56, &item, &sha256).unwrap_err(),
@@ -176,6 +119,24 @@ mod tests {
                 root.local(55, &item, &"0".repeat(64)).unwrap_err(),
                 "sha256_mismatch"
             );
+
+            let receipts = root.receipts(true).unwrap();
+            let central = receipts.target(&legacy).unwrap();
+            // A conflicting central digest always takes priority over the legacy copy.
+            fs::write(&central, "0".repeat(64)).unwrap();
+            assert_eq!(
+                root.local(55, &item, &sha256).unwrap_err(),
+                "sha256_mismatch"
+            );
+            fs::write(&central, &sha256).unwrap();
+            let marker = central.with_extension("owner");
+            fs::write(&marker, b"legacy").unwrap();
+            assert!(root.local(55, &item, &sha256).is_ok());
+            let request = json!({"op":"cleanup","args":{"item":item,"sha256":sha256}});
+            assert!(serde_json::from_value::<super::super::Command>(request).is_err());
+            assert_eq!(fs::read(&out.path).unwrap(), b"data");
+            assert_eq!(fs::read(marker).unwrap(), b"legacy");
+
             fs::write(&out.path, b"short").unwrap();
             assert_eq!(root.local(55, &item, &sha256).unwrap_err(), "size_mismatch");
         }

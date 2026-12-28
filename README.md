@@ -146,7 +146,7 @@ The worker commits completed files and receipts without overwriting existing tar
 
 On Linux, if exclusive rename is unsupported, download destinations and receipts may use exclusive hard-link creation in the same directory. A conflict or an unexpected link count stops publication. This fallback does not apply to credentials.
 
-New `.sha256` and `.owner` receipts go in a single `.tdl-meta/` directory under the download root, including for media in nested folders. Keep this directory when backing up downloads. Partial downloads and their checkpoints stay next to the media.
+New downloads write only a `.sha256` receipt in `.tdl-meta/` at the download root. Existing `.owner` files are left untouched. Keep this directory when backing up downloads. Partial downloads and their checkpoints stay next to the media.
 
 The worker reads a legacy receipt beside a file only when its central copy is absent. It leaves old receipts in place and refuses to bypass a damaged central receipt. Older workers cannot read the central directory. Before downgrading, stop the worker and restore the matching receipts beside each file, keeping their original names.
 

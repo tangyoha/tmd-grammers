@@ -91,29 +91,7 @@ async fn attempt(dir: &Path, stage: &str) {
         .unwrap();
     assert_eq!(stage, "finish");
     assert_eq!(result.verified_sha256, Some(expected));
-    let file = fs::File::open(&path).unwrap();
-    let identity = result
-        .published_identity
-        .expect("identity of published file");
-    assert_eq!(transfer::file_identity(&file), Some(identity));
-    drop(file);
-    let digest = queue::hex_digest(expected);
-    let (marker, _) = owner_receipt(&path, "offline", &digest, identity);
-    let receipts = root.receipts(false).unwrap();
-    let marker = receipts.target(&marker).unwrap();
-    // A verified skip cannot authorize deletion of a replacement file.
     let verify = expected_digest(&root.receipts(false).unwrap(), &path, "offline").unwrap();
-    let (_, stop) = watch::channel(false);
-    assert!(
-        complete(&path, verify.clone(), SIZE as u64, stop)
-            .unwrap()
-            .is_some()
-    );
-    assert!(!marker.exists());
-    // An unavailable sidecar must not damage or invalidate completed output.
-    fs::create_dir(&marker).unwrap();
-    record_owner(&receipts, &path, "offline", &digest, identity);
-    fs::remove_dir(&marker).unwrap();
     let (_, stop) = watch::channel(false);
     assert!(
         complete(&path, verify, SIZE as u64, stop)
