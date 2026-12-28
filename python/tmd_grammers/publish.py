@@ -53,9 +53,7 @@ def _stage(client, journal, ticket, key, scope, attempt):
         "INSERT OR IGNORE INTO publish_history VALUES(?,?,?,0,0)",
         (key, scope, journal._seal(key, scope)),
     )
-    history = db.execute(
-        "SELECT scope,seal,risks,guarded FROM publish_history WHERE operation=?", (key,)
-    ).fetchone()
+    history = journal._history(key)
     if (
         not history
         or history[2]

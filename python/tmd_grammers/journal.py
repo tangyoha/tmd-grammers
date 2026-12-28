@@ -124,10 +124,6 @@ class Journal:
                     replayable INTEGER NOT NULL CHECK(replayable IN (0,1)),seal TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS publish_acks(
                     ticket TEXT PRIMARY KEY,operation TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS publish_retained(
-                    source TEXT NOT NULL,target TEXT NOT NULL,topic INTEGER NOT NULL,
-                    reply INTEGER NOT NULL,source_id INTEGER NOT NULL,
-                    PRIMARY KEY(source,target,topic,reply,source_id));
                 CREATE TABLE IF NOT EXISTS publish_parked(
                     random_id TEXT PRIMARY KEY REFERENCES withdrawn(random_id) ON DELETE CASCADE);
             """
@@ -250,14 +246,16 @@ class Journal:
             (operation,),
         ).fetchall()
 
-    def retain_untracked(self, source, target, ids, *, topic=None, reply=None):
-        """Remember a manually cleared legacy task that had no delivery intent."""
-        if not self._lease or not self.db.in_transaction:
-            raise RuntimeError("recovery_transaction_required")
-        self.db.executemany(
-            "INSERT OR IGNORE INTO publish_retained VALUES(?,?,?,?,?)",
-            ((str(source), str(target), topic or 0, reply or 0, mid) for mid in ids),
-        )
+    def _history(self, key):
+        return self.db.execute(
+            "SELECT scope,seal,risks,guarded FROM publish_history WHERE operation=?", (key,)
+        ).fetchone()
+
+    def _has_receipt(self, key, members):
+        """Both partial and unassigned receipts prevent a verified-absent retry."""
+        return any(remote is not None for _, _, remote in members) or self.db.execute(
+            "SELECT 1 FROM receipt_evidence WHERE operation=?", (key,)
+        ).fetchone() is not None
 
     def _seal(self, key, scope):
         row = self.db.execute(
@@ -282,13 +280,9 @@ class Journal:
         }
         for key in operations:
             rows = self._members(key)
-            if any(r[2] is not None for r in rows) or self.db.execute(
-                "SELECT 1 FROM receipt_evidence WHERE operation=?", (key,)
-            ).fetchone():
+            if self._has_receipt(key, rows):
                 raise UserError("receipt_conflict")
-            history = self.db.execute(
-                "SELECT scope,seal,risks,guarded FROM publish_history WHERE operation=?", (key,)
-            ).fetchone()
+            history = self._history(key)
             if history and history[3]:
                 continue
             if history and (history[2] or history[1] != self._seal(key, history[0])):
@@ -398,19 +392,15 @@ class Journal:
             (key,),
         ).fetchone()
         if row:
-            history = self.db.execute(
-                "SELECT scope,seal,risks,guarded FROM publish_history WHERE operation=?", (key,)
-            ).fetchone()
-            guarded = row[1] in ("ready", "rejected") and history and history[3]
+            history = self._history(key) if row[1] in ("ready", "rejected") else None
+            guarded = history and history[3]
             stored = self._members(key)
             if guarded and (
                 (history[0] and scope != history[0])
                 or (payload["mode"] == "forward" and not history[0])
                 or history[1] != self._seal(key, history[0])
-                or row[0] != fingerprint or any(r[2] is not None for r in stored)
-                or self.db.execute(
-                    "SELECT 1 FROM receipt_evidence WHERE operation=?", (key,)
-                ).fetchone()
+                or row[0] != fingerprint
+                or self._has_receipt(key, stored)
             ):
                 raise UserError("send_review")
             if row[0] != fingerprint:
@@ -654,10 +644,7 @@ class Journal:
             verified_absent
             and confirmed is None
             and row[1] != "malformed"
-            and all(x[2] is None for x in rows)
-            and not self.db.execute(
-                "SELECT 1 FROM receipt_evidence WHERE operation=?", (key,)
-            ).fetchone()
+            and not self._has_receipt(key, rows)
         ):
             self._record(
                 key, "ready", [None] * len(rows), "manually_verified_absent"

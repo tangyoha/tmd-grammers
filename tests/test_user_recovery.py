@@ -70,23 +70,24 @@ class RecoveryTest(unittest.TestCase):
         self.journal.finish(self.key, [5008, 5009])
         # Simulate an unselected member parked by the earlier SDK.
         self.db.execute("INSERT INTO withdrawn VALUES('-40','-93',0,0,19,'77')")
-        self.assertTrue(inspect_delivery(self.db, 41, -40, -93, 19)["review"])
-        self.assertEqual(
-            inspect_delivery(self.db, 41, -40, -93, 19)["state"], "withdrawn"
-        )
-        self.assertTrue(inspect_delivery(self.db, 41, -40, -93, 19)["conflict"])
+        entry = inspect_delivery(self.db, 41, -40, -93, 19)
+        self.assertTrue(entry["review"])
+        self.assertEqual(entry["state"], "withdrawn")
+        self.assertTrue(entry["conflict"])
 
     def test_malformed_evidence_survives_unknown_retries_and_crashes(self):
         self.journal.reconcile(self.key, verified_absent=True)
         self.journal.begin(self.payload, retry=True)
         self.journal.finish(self.key, [5008])
         original = self.journal._members(self.key)
-        for replacement in (self.payload, dict(self.payload, mode="forward")):
+        split = dict(self.payload, members=self.payload["members"][1:])
+        for replacement in (self.payload, dict(self.payload, mode="forward"), split):
             with self.assertRaisesRegex(UserError, "send_review"):
                 self.journal.begin(replacement, retry=True)
             self.assertEqual(self.journal._members(self.key), original)
             self.assertEqual(next(self.journal.unresolved())["evidence_ids"], [5008])
             self.assertTrue(inspect_delivery(self.db, 41, -40, -93, 8)["conflict"])
+            self.assertIsNone(self.db.execute("SELECT * FROM withdrawn").fetchone())
         self.journal.close()
         current = Journal(self.path)
         self.addCleanup(current.close)
@@ -110,18 +111,6 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(UserError, "receipt_conflict"):
             current.reconcile(self.key, verified_absent=True)
         self.assertFalse(next(current.unresolved())["evidence_ids"])
-
-    def test_ambiguous_album_must_not_lose_evidence_by_splitting(self):
-        self.journal.reconcile(self.key, verified_absent=True)
-        self.journal.begin(self.payload, retry=True)
-        self.journal.finish(self.key, [5008])
-        original = self.journal._members(self.key)
-        one = dict(self.payload, members=self.payload["members"][1:])
-        with self.assertRaisesRegex(UserError, "send_review"):
-            self.journal.begin(one, retry=True)
-        self.assertEqual(self.journal._members(self.key), original)
-        self.assertEqual(next(self.journal.unresolved())["evidence_ids"], [5008])
-        self.assertIsNone(self.db.execute("SELECT * FROM withdrawn").fetchone())
 
     def test_later_partial_confirmation_keeps_proof_with_the_remaining_member(self):
         self.journal.reconcile(self.key, verified_absent=True)
