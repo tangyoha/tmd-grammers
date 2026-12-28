@@ -60,11 +60,6 @@ _ON_ROUTE = (
 )
 
 
-def _place(payload):
-    """The same route as a key, with an empty topic or reply as 0."""
-    return payload["source"], payload["target"], payload.get("topic") or 0, payload.get("reply") or 0
-
-
 def _on_route(payload, message_id):
     topic = payload.get("topic")
     return message_id, payload["source"], payload["target"], topic, topic, payload.get("reply")
@@ -106,11 +101,6 @@ class Journal:
                 CREATE TABLE IF NOT EXISTS receipt_evidence(
                     operation TEXT NOT NULL REFERENCES deliveries(operation),
                     remote_id INTEGER NOT NULL,PRIMARY KEY(operation,remote_id));
-                CREATE TABLE IF NOT EXISTS withdrawn(
-                    source TEXT NOT NULL,target TEXT NOT NULL,
-                    topic INTEGER NOT NULL,reply INTEGER NOT NULL,source_id INTEGER NOT NULL,
-                    random_id TEXT NOT NULL UNIQUE,
-                    PRIMARY KEY(source,target,topic,reply,source_id));
             """
             )
         except BaseException:
@@ -186,7 +176,7 @@ class Journal:
             if self._bound:
                 return
             self.db.execute(
-                "UPDATE deliveries SET state='unknown', reason='interrupted' WHERE state='pending'"
+                "UPDATE deliveries SET state='unknown', reason=COALESCE(reason,'interrupted') WHERE state='pending'"
             )
         self._bound = True
 
@@ -203,46 +193,50 @@ class Journal:
             (operation, _digest(payload)),
         ).fetchone() is not None
 
-    def _withdraw(self, payload, source_ids):
-        """Let a retry replace every unconfirmed request that overlaps it.
+    def _take_over(self, payload, source_ids):
+        """Move the unconfirmed members of a retry out of their earlier requests.
 
-        A confirmed member keeps its receipt. The others keep their random IDs,
-        so Telegram can still recognize a repeat of a request that did arrive.
+        Returns their random IDs, so Telegram can still recognize a repeat. If
+        one of those requests may have arrived, also returns the reason and the
+        IDs from malformed receipts. Members outside the retry stay in their
+        request, with its state.
         """
-        operations = {
-            row[0]
-            for message_id in source_ids
-            for row in self.db.execute(
-                f"SELECT d.operation {_ON_ROUTE} AND d.state IN ('ready','unknown','rejected')",
+        random_ids, reasons, operations, evidence = {}, set(), set(), set()
+        for message_id in source_ids:
+            for key, state, reason, random_id in self.db.execute(
+                f"SELECT d.operation,d.state,d.reason,m.random_id {_ON_ROUTE} "
+                "AND m.remote_id IS NULL AND d.state IN ('ready','unknown','rejected')",
                 _on_route(payload, message_id),
-            )
-        }
+            ).fetchall():
+                random_ids.setdefault(message_id, random_id)
+                operations.add(key)
+                if state == "unknown":
+                    reasons.add(reason)
+                self.db.execute("DELETE FROM members WHERE random_id=?", (random_id,))
         for key in operations:
-            open_members = [r[:2] for r in self._members(key) if r[2] is None]
-            self.db.executemany(
-                "INSERT OR IGNORE INTO withdrawn VALUES(?,?,?,?,?,?)",
-                ((*_place(payload), *member) for member in open_members),
+            left = self._members(key)
+            evidence.update(
+                self.db.execute("SELECT remote_id FROM receipt_evidence WHERE operation=?", (key,))
             )
-            self.db.execute("DELETE FROM members WHERE operation=? AND remote_id IS NULL", (key,))
-            for table in ("receipt_evidence", "upload_fingerprints"):
-                self.db.execute(f"DELETE FROM {table} WHERE operation=?", (key,))
-            if self._members(key):
-                # The request no longer matches its first selection.
+            self.db.execute("DELETE FROM upload_fingerprints WHERE operation=?", (key,))
+            if any(remote is None for _, _, remote in left):
+                # The request no longer matches its first selection. Receipts go by position.
+                self.db.execute("UPDATE deliveries SET fingerprint='' WHERE operation=?", (key,))
+                self.db.executemany(
+                    "UPDATE members SET position=? WHERE random_id=?",
+                    ((index, random_id) for index, (_, random_id, _) in enumerate(left)),
+                )
+                continue
+            self.db.execute("DELETE FROM receipt_evidence WHERE operation=?", (key,))
+            if left:
                 self.db.execute(
                     "UPDATE deliveries SET state='confirmed',reason=NULL,fingerprint='' WHERE operation=?", (key,)
                 )
             else:
                 self.db.execute("DELETE FROM deliveries WHERE operation=?", (key,))
-
-    def _random_id(self, payload, message_id):
-        """Reuse the ID of a withdrawn request, once."""
-        where = "FROM withdrawn WHERE source=? AND target=? AND topic=? AND reply=? AND source_id=?"
-        place = *_place(payload), message_id
-        row = self.db.execute(f"SELECT random_id {where}", place).fetchone()
-        if not row:
-            return str(secrets.randbelow(2**63 - 1) + 1)
-        self.db.execute(f"DELETE {where}", place)
-        return row[0]
+        # A malformed receipt proves that something arrived, so it cannot be ruled out by hand.
+        reason = "malformed" if "malformed" in reasons else "unknown" if reasons else None
+        return random_ids, reason, evidence
 
     def begin(self, payload, *, retry=False):
         account = self.account
@@ -295,8 +289,8 @@ class Journal:
         upload = _upload_fingerprint(payload)
         now = int(time.time())
         with self.transaction():
-            if retry:
-                self._withdraw(payload, source_ids)
+            # A pending request holds the reason why an earlier one may have arrived.
+            random_ids, earlier, evidence = self._take_over(payload, source_ids) if retry else ({}, None, ())
             row = self.db.execute(
                 "SELECT fingerprint,state,reason FROM deliveries WHERE operation=?",
                 (key,),
@@ -337,7 +331,7 @@ class Journal:
                     if overlap:
                         raise UserError("operation_payload_mismatch")
                 self.db.execute(
-                    "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',NULL,?)",
+                    "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',?,?)",
                     (
                         key,
                         fingerprint,
@@ -346,8 +340,12 @@ class Journal:
                         payload["mode"],
                         payload.get("topic"),
                         payload.get("reply"),
+                        earlier,
                         now,
                     ),
+                )
+                self.db.executemany(
+                    "INSERT INTO receipt_evidence VALUES(?,?)", ((key, remote) for remote, in evidence)
                 )
                 if upload:
                     self.db.execute(
@@ -360,7 +358,7 @@ class Journal:
                             key,
                             index,
                             m["message_id"],
-                            self._random_id(payload, m["message_id"]),
+                            random_ids.get(m["message_id"]) or str(secrets.randbelow(2**63 - 1) + 1),
                         ),
                     )
                 stored = self._members(key)
@@ -405,11 +403,18 @@ class Journal:
         )
 
     def finish(self, key, ids=None, rejected=False, retryable=False):
+        """Record the outcome.
+
+        A retry that was not sent or was rejected says nothing about an earlier
+        request that may have arrived, so the members stay unknown.
+        """
         with self.transaction():
-            if self.db.execute(
-                "SELECT state FROM deliveries WHERE operation=?", (key,)
-            ).fetchone() != ("pending",):
+            row = self.db.execute(
+                "SELECT state,reason FROM deliveries WHERE operation=?", (key,)
+            ).fetchone()
+            if not row or row[0] != "pending":
                 raise UserError("invalid_delivery_state")
+            earlier = row[1]
             count = len(self._members(key))
             malformed = ids is not None and not _valid_ids(ids, count)
             if malformed:
@@ -436,11 +441,13 @@ class Journal:
                 state = "unknown"
             elif retryable and not any(ids):
                 state = "ready"
+            if earlier and state in ("ready", "rejected"):
+                state = "unknown"
             self._record(
                 key,
                 state,
                 ids,
-                "malformed" if malformed else None if state == "confirmed" else state,
+                "malformed" if malformed else None if state == "confirmed" else earlier or state,
             )
         return state
 

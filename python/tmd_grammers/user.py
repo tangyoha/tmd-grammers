@@ -852,7 +852,9 @@ class UserClient:
         """Persist before dispatch. An ambiguous write is never repeated automatically.
 
         retry=True lets the caller send members without a receipt again, under
-        their first random IDs. The caller limits how often it does so.
+        their first random IDs. The caller limits how often it does so. Errors
+        describe this attempt. The journal keeps an unknown state if an
+        earlier one may have arrived.
         """
         source = str(decimal(peer(source)))
         target = str(decimal(peer(target)))
