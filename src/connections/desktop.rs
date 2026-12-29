@@ -33,9 +33,7 @@ impl AccessState {
 async fn import_again<F: Future<Output = Result<()>>>(mut import: impl FnMut() -> F) -> Result<()> {
     for _ in 0..2 {
         match import().await {
-            Err(
-                "network" | "rpc_timeout" | "dc_timeout" | "resolve_timeout" | "sender_dropped",
-            ) => {
+            Err("network" | "rpc_timeout" | "sender_dropped") => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             result => return result,

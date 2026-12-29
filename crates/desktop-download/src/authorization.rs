@@ -316,8 +316,8 @@ async fn bind(
                 }
                 match reply.event {
                     Event::Rpc(id, result) if id == stamp.id => {
-                        // The worker knows whether a file needs this DC. Only
-                        // then may a rejected login stop the account.
+                        // A rejected login stops the account only when a file
+                        // gets this answer, not for an early connection.
                         let data = result.map_err(|e| match e {
                             Error::AuthorizationLost => e,
                             _ => net.observed(e),

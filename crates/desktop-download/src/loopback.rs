@@ -423,11 +423,11 @@ async fn idle_redials_slow_down_but_a_request_dials_at_once() {
     seed(&keys, &plan);
     let net = test_net();
     let link = Link::open(plan, net.clone(), keys, true, || panic!());
-    let soon = Duration::from_millis(500);
+    let soon = Duration::from_secs(1);
     for _ in 0..5 {
-        drop(timeout(4 * soon, listener.accept()).await.unwrap());
+        drop(timeout(2 * soon, listener.accept()).await.unwrap());
     }
-    assert!(timeout(soon, listener.accept()).await.is_err());
+    assert!(timeout(soon / 2, listener.accept()).await.is_err());
     let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
     let mut peer = timeout(soon, Peer::accept(&listener, true)).await.unwrap();
     let request = peer.requests().await.unwrap().pop().unwrap();
@@ -435,6 +435,29 @@ async fn idle_redials_slow_down_but_a_request_dials_at_once() {
     assert!(matches!(reply.get().await, Ok(Answer::Bytes(_))));
     let s = net.stats.snapshot();
     assert_eq!((s.idle_closes, s.media_io + s.media_eof), (5, 0));
+}
+
+#[tokio::test]
+async fn a_request_gets_every_key_attempt_after_background_failures() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plan = plan(listener.local_addr().unwrap());
+    let link = Link::open(plan, test_net(), Arc::default(), true, || panic!());
+    for _ in 0..4 {
+        drop(listener.accept().await.unwrap());
+    }
+    let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
+    let mut attempts = 0;
+    let refuse = async {
+        loop {
+            drop(listener.accept().await.unwrap());
+            attempts += 1;
+        }
+    };
+    tokio::select! {
+        _ = refuse => unreachable!(),
+        result = reply.get() => assert!(result.is_err()),
+    }
+    assert!(attempts >= 5, "{attempts}");
 }
 
 #[tokio::test]

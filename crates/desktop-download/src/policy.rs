@@ -440,13 +440,15 @@ pub(crate) mod tests {
             self.1.notify_waiters();
         }
     }
-    pub fn stoppable_net(delay: Duration) -> Arc<Net> {
-        let guard = Stop(
+    pub fn stoppable(delay: Duration) -> Arc<dyn Guard> {
+        Arc::new(Stop(
             false.into(),
             tokio::sync::Notify::new(),
             Instant::now() + delay,
-        );
-        Arc::new(Net::new(Config::new(1, None), Arc::new(guard)).unwrap())
+        ))
+    }
+    pub fn stoppable_net(delay: Duration) -> Arc<Net> {
+        Arc::new(Net::new(Config::new(1, None), stoppable(delay)).unwrap())
     }
     #[tokio::test(start_paused = true)]
     async fn terminal_failure_interrupts_server_backoff_without_retrying() {

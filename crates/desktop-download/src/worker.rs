@@ -217,6 +217,7 @@ impl Worker {
             }
             let mut stream = None;
             if current.as_ref().is_none_or(|k| !k.live()) {
+                let early = !state.ledger.busy();
                 let auth = interruptible(
                     &mut state.ledger,
                     &mut self.rx,
@@ -228,14 +229,12 @@ impl Worker {
                 let Authorized { temp, start } = match auth {
                     Ok(a) => a,
                     Err(Error::Cancelled) => continue,
-                    Err(e) if e.lost() && !state.ledger.busy() => {
-                        self.rest(state, idle.after_loss()).await;
+                    // A request that arrived meanwhile gets all attempts.
+                    Err(e) if e.lost() && early => {
+                        if !state.ledger.busy() {
+                            self.rest(state, idle.after_loss()).await;
+                        }
                         continue;
-                    }
-                    // An early connection only gives up. The first file that
-                    // needs this DC opens a new link and gets the same answer.
-                    Err(Error::AuthorizationLost) if state.ledger.busy() => {
-                        return Err(self.net.observed(Error::AuthorizationLost));
                     }
                     Err(e) => return Err(e),
                 };
@@ -404,8 +403,11 @@ impl Worker {
             }
             let now = Instant::now();
             let idle = !state.ledger.busy();
-            if idle && !self.resident {
-                state.watch.idle();
+            if idle {
+                state.failures = 0;
+                if !self.resident {
+                    state.watch.idle();
+                }
             }
             let ping_at = state.watch.ping_at().filter(|_| idle && self.resident);
             let (blocked, _) = self.net.guard.status()?;

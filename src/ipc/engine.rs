@@ -151,7 +151,7 @@ mod tests {
             Wait(5),
             Cancelled,
             Server,
-            Host("media_auth_timeout"),
+            Host("media_auth_uncertain"),
         ] {
             assert_eq!(file_error(e), e.stage());
         }

@@ -346,7 +346,12 @@ impl Lease {
                     result=&mut response=>{
                         // This is the handoff point. A later retirement cannot
                         // invalidate an answer already accepted by this caller.
-                        if live() { return result; }
+                        if live() {
+                            return result.map_err(|e| match e {
+                                Error::AuthorizationLost => self.hub.net.observed(e),
+                                _ => e,
+                            });
+                        }
                         break;
                     },
                 }
@@ -375,9 +380,13 @@ impl Hub {
         id: Physical,
         plan: &Plan,
     ) -> &'a mut Socket {
-        if state.sockets.get(&id).is_some_and(|s| s.link.stopped()) {
-            state.sockets.remove(&id);
-        }
+        // An idle link with a replaced login would fight for the shared key.
+        state.sockets.retain(|k, s| {
+            if *k == id {
+                return !s.link.stopped();
+            }
+            k.zone != id.zone || k.tag == id.tag || !s.usage.is_empty()
+        });
         state.sockets.entry(id).or_insert_with(|| {
             let weak = Arc::downgrade(self);
             let generation = self.next();

@@ -38,8 +38,8 @@
 
 - 300 秒预算由整个账号的常驻 desktop IPC 进程共享。新任务、并发任务、连接重建和 begin() 均不清零。只有上次服务端等待结束后连续 3600 秒没有新等待，才在下次收到等待时更新这一段预算。单次超过 300 秒也立即终止。跨任务的累计 wait_ms 与反馈标记始终单调，重启仍以已持久化的最长截止时间为准。旧 CLI 与 legacy 继续使用原进程预算。终止信号立即唤醒等待中的控制与文件任务。
 
-- 文件的 420 FLOOD_WAIT 和 FLOOD_PREMIUM_WAIT 仅在有正秒数时自动等候。暂停以最长截止时间合并，仅累计延长部分，合计超过 300 秒即终止。429、其他 420、未知 FLOOD 和零秒都终止并持久化至少 max(60, 服务端秒数) 秒。主授权失效停止共享账号。非主 DC 的 AUTH_KEY_UNREGISTERED 仅允许一次受锁保护的修复，再失败只结束相关文件并报告 media_dc_unauthorized。导入结果不明时禁止整任务重试。控制层已观察的错误通过 Host 传递，禁止二次计数。Guard 必须实现终止与持久化接口。两个通道共享同一暂停代次，跨代回包不扩窗。
-- 仅可幂等重读的 Eof、Io、ConnectTimeout、ReceiveTimeout、RetryBudget 和 LinkClosed 映射 part_network_exhausted。整任务只重试该码及 network、dc_timeout、resolve_timeout、rpc_timeout，按 10、30、90、180 秒退避，共享 600 秒最多 4 次重启。分片恢复和明确可重试的控制端 5xx 最多 7 次指数退避。身份、未知授权结果、完整性、限流终止、落盘和发送均不通过整任务重试。跨尝试累计已取字节和分片重试，进度不倒退。
+- 文件的 420 FLOOD_WAIT 和 FLOOD_PREMIUM_WAIT 仅在有正秒数时自动等候。暂停以最长截止时间合并，仅累计延长部分，合计超过 300 秒即终止。429、其他 420、未知 FLOOD 和零秒都终止并持久化至少 max(60, 服务端秒数) 秒。主授权失效停止共享账号。非主 DC 的 AUTH_KEY_UNREGISTERED 仅允许一次受锁保护的修复，再失败只结束相关文件并报告 media_dc_unauthorized。导入没有收到回复时重新导出再导入，最多再试 2 次，仍失败则按下一条的规则重试整任务。控制层已观察的错误通过 Host 传递，禁止二次计数。Guard 必须实现终止与持久化接口。两个通道共享同一暂停代次，跨代回包不扩窗。
+- 仅可幂等重读的 Eof、Io、ConnectTimeout、ReceiveTimeout、RetryBudget 和 LinkClosed 映射 part_network_exhausted。整任务只重试该码及 network、dc_timeout、resolve_timeout、rpc_timeout，按 10、30、90、180 秒退避，共享 600 秒最多 4 次重启。分片恢复和明确可重试的控制端 5xx 最多 7 次指数退避。身份、被拒绝的授权、完整性、限流终止、落盘和发送均不通过整任务重试。跨尝试累计已取字节和分片重试，进度不倒退。
 - 状态中账号冷却、flood_waits 及 job_retries 来自宿主，文件会话、文件计数、网络片和在途来自选中后端。Bot 首启、重连和每次心跳核查版本 0.4.0、调度、引擎和网络片，异常不报 ready。致命状态停止，禁止无休止重启。
 
 ### 互斥发布门禁
