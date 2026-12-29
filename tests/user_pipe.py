@@ -70,6 +70,24 @@ reply(
     "ready",
 )
 active = None
+job = None
+ticket_file = None
+
+
+def save(state, started, **fields):
+    status = dict(key, state=state, started=started, **fields)
+    ticket_file.write_text(json.dumps(status), encoding="ascii")
+
+
+def finish(value, *, started=True, target=None):
+    if isinstance(value, str):
+        save("error", started, error=value)
+        reply(target or number, value, "error")
+    else:
+        save("result", started, **value)
+        reply(target or number, value)
+
+
 transfers = {}
 held_status = []
 count = 0
@@ -124,9 +142,14 @@ for line in sys.stdin.buffer:
     elif op == "cancel":
         reply(number, {"accepted": active == args["target"]})
         if active:
-            reply(
-                active, "send_rejected" if mode == "stop_send" else "cancelled", "error"
-            )
+            if mode == "stop_send":
+                finish("send_rejected", target=active)
+            elif mode == "cancel_prepare":
+                reply(active, True)
+            elif mode == "cancel_success":
+                finish({"ids": [47]}, target=active)
+            else:
+                reply(active, "cancelled", "error")
             active = None
         for pending in held_status:
             reply(pending, {"download": None})
@@ -206,32 +229,84 @@ for line in sys.stdin.buffer:
             ),
         )
         active = None
+    elif op == "send_prepare":
+        job = args["job"]
+        assert args["ticket"].startswith(epoch)
+        key = {"ticket": args["ticket"], "operation_id": job["operation_id"]}
+        ticket_file = root / args["ticket"]
+        save("prepared", False)
+        if mode == "exit_prepared":
+            sys.exit(9)
+        if mode == "cancel_prepare":
+            active = number
+            continue
+        reply(number, True)
+    elif op == "send_status":
+        path = root / args["ticket"]
+        record = json.loads(path.read_text()) if path.exists() else dict(args, state="absent", started=False)
+        if mode == "wrong_ticket":
+            record["ticket"] = "0" * 64
+        reply(number, record)
+    elif op == "send_ack":
+        (root / args["ticket"]).unlink(missing_ok=True)
+        if mode == "exit_ack" and first:
+            sys.exit(9)
+        reply(number, True)
     elif op == "send":
+        assert args == key and job is not None
+        args, job = job, None
+        if mode == "exit_preflight":
+            sys.exit(9)
+        if mode == "missing_record":
+            ticket_file.unlink()
+            sys.exit(9)
+        save("armed", True)
+        if mode == "global_flood":
+            print(json.dumps({"ok": False, "error": "flood_wait"}), flush=True)
+            sys.exit(1)
+        if mode.startswith("error_"):
+            code = mode.removeprefix("error_")
+            finish(code, started=code not in {
+                "send_not_sent", "send_cancelled", "channel_private", "missing_file",
+            })
+            continue
         if mode == "scope" and log.read_text().splitlines().count("send") == 1:
             assert args["source_scope"] == {"id": 41, "forum": True}
             assert args["topic"] is None
-            reply(number, "send_not_sent", "error")
+            finish("send_not_sent", started=False)
             continue
         if mode == "scope":
             assert "source_scope" not in args
         if mode == "missing_receipt":
-            reply(number, {})
+            finish({})
             continue
-        if mode == "stop_send":
+        if mode in ("stop_send", "cancel_success"):
             active = number
             reply(number, {"message_id": 9, "bytes": 1, "total": 4}, "progress")
             continue
+        if mode == "late_receipt":
+            import time
+
+            reply(number, {"message_id": 9, "bytes": 1, "total": 4}, "progress")
+            sys.stdin.buffer.read()
+            time.sleep(3.2)  # Longer than the ordinary failed-pipe grace.
+            save("result", True, ids=[47])
+            sys.exit(0)
         if mode == "uncertain":
             sys.exit(9)
+        if mode == "exit_result":
+            save("result", True, ids=[47])
+            sys.exit(9)
+        if mode == "exit_rejected":
+            save("error", True, error="send_rejected")
+            sys.exit(9)
         if mode == "refused":
-            reply(number, "send_rejected", "error")
+            finish("send_rejected")
         elif mode == "slow" and log.read_text().splitlines().count("send") == 1:
-            reply(number, "flood_wait", "error")
+            finish("flood_wait")
         elif mode == "partial":
-            reply(number, {"ids": [47, None]})
+            finish({"ids": [47, None]})
         else:
-            reply(number, {"ids": [47]})
-    elif op == "cleanup":
-        reply(number, True)
+            finish({"ids": [47]})
     else:
         raise ValueError("unknown operation")

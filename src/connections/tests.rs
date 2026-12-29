@@ -145,3 +145,90 @@ async fn a_rejected_key_cannot_reappear_after_a_failed_refresh() {
     assert!(pool.remembered_key(dc).unwrap().is_none());
     assert_eq!(saves.lock().unwrap().as_slice(), &[(dc, false)]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn publication_keeps_its_direct_reply_even_when_the_session_stops() {
+    let (client, session) = offline_client();
+    let pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    let response = pool
+        .publish_rpc(|| {
+            Ok(async {
+                pool.shared.pause(60, Some("transport_flood"));
+                Ok(77)
+            })
+        })
+        .await;
+    assert!(matches!(response, Ok(77)));
+    assert_eq!(pool.check_session(), Err("transport_flood"));
+    let invoked = std::cell::Cell::new(false);
+    let next = pool
+        .publish_rpc(|| {
+            invoked.set(true);
+            Ok(async { Ok(()) })
+        })
+        .await;
+    assert!(!invoked.get());
+    assert!(matches!(
+        next,
+        Err(ControlError::Stopped("transport_flood"))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_flood_remains_a_rejection_and_stops_subsequent_calls() {
+    let (client, session) = offline_client();
+    let pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    let response = pool
+        .publish_rpc(|| {
+            Ok(async {
+                Err::<(), _>(InvocationError::Rpc(grammers_client::sender::RpcError {
+                    code: 429,
+                    name: "FLOOD_WAIT".into(),
+                    value: Some(400),
+                    caused_by: None,
+                }))
+            })
+        })
+        .await;
+    assert!(matches!(response, Err(ControlError::Rpc(InvocationError::Rpc(r))) if r.code == 429));
+    assert_eq!(pool.check_session(), Err("flood_wait"));
+    assert_eq!(pool.report()["cooldown_ms"], 400_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_publication_only_arms_after_cooldown_and_pacing() {
+    let (client, session) = offline_client();
+    let mut pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    pool.set_continuous_rate(64).unwrap();
+    pool.pause(20);
+    let start = Instant::now();
+    for delay in [20_000, 20_500] {
+        let persist = || {
+            assert_eq!(start.elapsed(), Duration::from_millis(delay));
+            Ok(())
+        };
+        let publication = crate::user::delivery::Publication::new(&persist);
+        let response = pool
+            .publish_rpc(|| {
+                publication.arm()?;
+                Ok(async {
+                    assert!(publication.started());
+                    Ok(7)
+                })
+            })
+            .await;
+        assert!(matches!(response, Ok(7)));
+    }
+    let broken = crate::user::delivery::Publication::new(&|| Err("publish_storage"));
+    let response = pool
+        .publish_rpc(|| {
+            broken.arm()?;
+            Ok(async { Ok(7) })
+        })
+        .await;
+    assert!(matches!(
+        response,
+        Err(ControlError::Stopped("publish_storage"))
+    ));
+    assert!(!broken.started());
+}

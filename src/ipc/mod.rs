@@ -5,6 +5,7 @@ mod download;
 mod engine;
 mod paths;
 pub(super) mod probe;
+mod publish;
 #[cfg(windows)]
 pub(crate) mod repair;
 mod wire;
@@ -64,17 +65,25 @@ enum Command {
     Ping,
     Status,
     Shutdown,
-    Cancel { target: u64 },
+    Cancel {
+        target: u64,
+    },
     Read(Query),
     Download(download::Item),
-    Send(tdl_rust::user::delivery::Send),
-    Cleanup(delivery::Cleanup),
+    SendPrepare {
+        ticket: String,
+        job: tdl_rust::user::delivery::Send,
+    },
+    Send(publish::Ticket),
+    SendStatus(publish::Ticket),
+    SendAck(publish::Ticket),
 }
 
 struct Service<'a> {
     backend: engine::Backend,
     user: Account<'a>,
     root: paths::Root,
+    tickets: publish::Tickets,
     out: wire::Output,
     part_size: usize,
     workers: usize,
@@ -130,12 +139,7 @@ impl Service<'_> {
                 _=cancel=>Err("cancelled"),
             },
             Command::Download(job) => self.download(id, job, cancel).await,
-            Command::Send(job) => self.send(id, job, cancel).await,
-            Command::Cleanup(job) => tokio::select! {
-                biased;
-                result=self.cleanup(job)=>result,
-                _=cancel=>Err("cancelled"),
-            },
+            Command::Send(ticket) => self.send(id, ticket, cancel).await,
             _ => Err("invalid_command"),
         };
         (id, result)
@@ -197,10 +201,13 @@ impl Service<'_> {
                                 self.out.finish(id,Ok(json!({"accepted":accepted}))).await?;
                             }
                             Command::Shutdown=>{closing=Some(id);activity.stop();}
+                            cmd @ (Command::SendPrepare{..}|Command::SendStatus(_)|Command::SendAck(_))=>{
+                                let result = self.tickets.control(cmd, &activity);
+                                self.out.finish(id,result).await?;
+                            }
                             cmd=>{
                                 let Some(cancel)=activity.admit(id,&cmd) else{
-                                    let code=if matches!(cmd,Command::Send(_)){"send_not_sent"}else{"busy"};
-                                    self.out.finish(id,Err(code)).await?;
+                                    self.out.finish(id,Err("busy")).await?;
                                     continue
                                 };
                                 running.push(Box::pin(self.operation(id,cmd,cancel)));
@@ -245,7 +252,7 @@ impl Activity {
         let (kind, limit) = match cmd {
             Command::Read(_) => (Kind::Read, 4),
             Command::Download(_) => (Kind::Download, self.slots()),
-            Command::Send(_) | Command::Cleanup(_) => (Kind::Write, 1),
+            Command::Send(_) => (Kind::Write, 1),
             _ => return None,
         };
         if self.active.values().filter(|(k, _)| *k == kind).count() >= limit {
@@ -294,6 +301,7 @@ pub(super) async fn serve(
     let backend = engine::Backend::new(req, user.pool, workers)?;
     let service = Service {
         backend,
+        tickets: publish::Tickets::new(&req.workdir, user.id, &setup.binding, &setup.epoch)?,
         user,
         root: setup.root,
         out,
@@ -318,6 +326,22 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn send_requires_a_ticket_and_cannot_take_a_second_payload() {
+        let op = "a".repeat(64);
+        let ticket = "b".repeat(64);
+        let job = json!({"operation_id":op,"source":"1","target":"2","mode":"copy",
+            "members":[{"message_id":1,"random_id":"9","text":"test","entities":[]}]});
+        let parse = |op, args| serde_json::from_value::<Command>(json!({"op":op,"args":args}));
+        assert!(parse("send", job.clone()).is_err());
+        assert!(parse("send_prepare", json!({"ticket":ticket,"job":job})).is_ok());
+        for cmd in ["send", "send_status", "send_ack"] {
+            assert!(parse(cmd, json!({"ticket":ticket,"operation_id":op})).is_ok());
+            assert!(parse(cmd, json!({"ticket":ticket,"operation_id":op,"job":job})).is_err());
+        }
+        assert!(wire::CAPS.contains(&"publish_ticket"));
+    }
+
     #[test]
     fn forum_topics_is_advertised_as_a_read_query() {
         let wire = json!({"op":"read", "args":{
