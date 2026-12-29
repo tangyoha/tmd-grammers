@@ -77,6 +77,7 @@ impl Account<'_> {
         progress: impl FnMut(u64),
     ) -> Result<e::InputMedia> {
         validate_size(media.size, self.me.chat.premium)?;
+        let _patience = self.pool.patience();
         let big = media.size > 10 * 1024 * 1024;
         let parts = media.size.div_ceil(CHUNK) as i32;
         let id = i64::from_le_bytes(getrandom::u64().map_err(|_| "random")?.to_le_bytes());

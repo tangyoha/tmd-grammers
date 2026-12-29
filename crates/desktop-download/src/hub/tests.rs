@@ -2,12 +2,14 @@ use super::*;
 mod rehome;
 mod saturation;
 use crate::{
+    ledger::Call,
     loopback::{Peer, location, plan, seed},
-    policy::tests::guard,
+    policy::tests::{guard, stoppable},
 };
 use std::time::Duration;
 use tokio::{
     net::TcpListener,
+    sync::mpsc,
     task::yield_now,
     time::{advance, timeout},
 };
@@ -145,6 +147,61 @@ async fn virtual_day_crosses_batches_pauses_and_reaps_without_leaking_permits() 
         8
     );
 }
+fn hold(e: &Engine, zone: Zone, index: usize, tag: [u8; 8]) -> mpsc::UnboundedReceiver<Call> {
+    let (link, calls) = Link::held_replies();
+    let socket = Socket {
+        link,
+        generation: e.hub.next(),
+        usage: HashMap::new(),
+        idle: None,
+    };
+    let mut state = e.hub.state.lock().unwrap();
+    state.sockets.insert(Physical { zone, index, tag }, socket);
+    calls
+}
+#[tokio::test]
+async fn a_rejected_login_stops_the_account_when_a_file_gets_the_answer() {
+    let e = Engine::new(Config::new(1, None), stoppable(Duration::ZERO)).unwrap();
+    let plan = plan("127.0.0.1:1".parse().unwrap());
+    let mut calls = hold(&e, plan.route.zone, 0, plan.tag());
+    let mut lease = e.hub.grant(1, plan.route.zone, 0, 0, true).await.unwrap();
+    let (result, _) = tokio::join!(
+        lease.call(&plan, || ReadPart::source(location(), 0)),
+        async {
+            let reply = calls.recv().await.unwrap().reply;
+            reply.send(Err(Error::AuthorizationLost)).ok()
+        }
+    );
+    assert!(matches!(result, Err(Error::AuthorizationLost)));
+    assert_eq!(e.hub.net.ready(), Err(Error::AuthorizationLost));
+}
+#[tokio::test(start_paused = true)]
+async fn only_the_first_link_of_a_media_dc_outlives_an_idle_source() {
+    let e = engine();
+    let (media, regular) = (Zone::Media(4), Zone::Regular(4));
+    let mut peers = Vec::new();
+    for (zone, index) in [(media, 0), (media, 1), (regular, 0)] {
+        peers.push(hold(&e, zone, index, [0; 8]));
+    }
+    for zone in [media, regular] {
+        assert!(e.hub.grant(1, zone, 0, 0, true).await.unwrap().finish());
+    }
+    let open = || {
+        let state = e.hub.state.lock().unwrap();
+        let mut ids: Vec<_> = state.sockets.keys().map(|p| (p.zone, p.index)).collect();
+        ids.sort();
+        ids
+    };
+    yield_now().await;
+    assert_eq!(open().len(), 3);
+    advance(IDLE).await;
+    yield_now().await;
+    assert_eq!(open(), [(media, 0)]);
+    // The same DC with a replaced login.
+    e.hub.warm(&plan("127.0.0.1:1".parse().unwrap()));
+    assert_eq!(open(), [(media, 0)]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancelled_capacity_waiters_never_block_another_job() {
     let mut config = Config::new(1, None);

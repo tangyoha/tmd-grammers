@@ -198,8 +198,11 @@ impl Ledger {
     pub fn busy(&self) -> bool {
         !self.work.is_empty()
     }
-    pub fn connected(&mut self) {
+    pub fn ping(&mut self) {
         self.control.send_ping = true;
+    }
+    pub fn connected(&mut self) {
+        self.ping();
         if let Some((ping, _)) = self.control.ping.take() {
             self.control.retire(ping.id);
         }

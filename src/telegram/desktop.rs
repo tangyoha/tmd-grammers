@@ -57,8 +57,7 @@ impl desktop::Host for Source<'_> {
     }
 
     async fn access(&self, dc: i32, stale: Option<u64>) -> desktop::Result<desktop::Access> {
-        // A missing authorization reply is ambiguous. Never replay the import.
-        self.desktop_control(self.pool.desktop_access(dc, stale), "media_auth_timeout")
+        self.desktop_control(self.pool.desktop_access(dc, stale), "rpc_timeout")
             .await
     }
 

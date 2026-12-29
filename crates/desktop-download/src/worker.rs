@@ -64,10 +64,13 @@ impl Link {
             rx,
         )
     }
+    /// A resident link connects at once, answers for its own health while idle
+    /// and reconnects in the background. Any other link waits for a request.
     pub fn open(
         plan: Plan,
         net: Arc<Net>,
         keys: Arc<Keyring>,
+        resident: bool,
         timed_out: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         // At most 256 requests per job are admitted by the scheduler. A link can
@@ -80,6 +83,7 @@ impl Link {
             plan,
             rx,
             wake: wake.clone(),
+            resident,
             timed_out: Box::new(timed_out),
         };
         let task = tokio::spawn(worker.run());
@@ -106,6 +110,7 @@ struct Worker {
     plan: Plan,
     rx: mpsc::UnboundedReceiver<Call>,
     wake: Arc<Notify>,
+    resident: bool,
     timed_out: Box<dyn Fn() + Send + Sync>,
 }
 struct Activity(Arc<Net>);
@@ -153,12 +158,13 @@ async fn interruptible<T>(
     ledger: &mut Ledger,
     rx: &mut mpsc::UnboundedReceiver<Call>,
     wake: &Notify,
+    resident: bool,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     tokio::pin!(work);
     loop {
         ledger.prune();
-        if !ledger.busy() {
+        if !resident && !ledger.busy() {
             return Err(Error::Cancelled);
         }
         tokio::select! {
@@ -199,9 +205,11 @@ impl Worker {
     async fn serve(&mut self, state: &mut State) -> Result<()> {
         let mut current: Option<Arc<Temp>> = None;
         let mut connected_before = false;
+        // Redials that no request waits for. They never spend its budget.
+        let mut idle = Retry::default();
         loop {
             state.ledger.prune();
-            while !state.ledger.busy() {
+            while !self.resident && !state.ledger.busy() {
                 let Some(call) = self.rx.recv().await else {
                     return Ok(());
                 };
@@ -209,16 +217,25 @@ impl Worker {
             }
             let mut stream = None;
             if current.as_ref().is_none_or(|k| !k.live()) {
+                let early = !state.ledger.busy();
                 let auth = interruptible(
                     &mut state.ledger,
                     &mut self.rx,
                     &self.wake,
+                    self.resident,
                     self.keys.acquire(&self.plan, &self.net),
                 )
                 .await;
                 let Authorized { temp, start } = match auth {
                     Ok(a) => a,
                     Err(Error::Cancelled) => continue,
+                    // A request that arrived meanwhile gets all attempts.
+                    Err(e) if e.lost() && early => {
+                        if !state.ledger.busy() {
+                            self.rest(state, idle.after_loss()).await;
+                        }
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
                 if let Some(s) = start {
@@ -239,6 +256,7 @@ impl Worker {
                         &mut state.ledger,
                         &mut self.rx,
                         &self.wake,
+                        self.resident,
                         self.plan
                             .route
                             .connect(&self.net, state.retry.connect_timeout()),
@@ -256,7 +274,15 @@ impl Worker {
                     state.retry.connected();
                     state.watch.connected(Instant::now());
                     state.ledger.connected();
-                    self.stream(&mut w, state, temp).await
+                    let opened = Instant::now();
+                    let result = self.stream(&mut w, state, temp).await;
+                    // Only a link that lasted may redial at once. A server that
+                    // keeps closing it is asked less and less often.
+                    if opened.elapsed() >= Duration::from_secs(60) {
+                        idle = Retry::default();
+                        state.replacements = 0;
+                    }
+                    result
                 }
                 // A plain probe never used the shared key, so its -404 is an
                 // ordinary lost connection and must not expire that key.
@@ -269,8 +295,14 @@ impl Worker {
             };
             let stats = &self.net.stats;
             state.ledger.prune();
-            if !state.ledger.busy() && matches!(error, Error::Eof | Error::Io) {
+            if !state.ledger.busy() && error.lost() {
                 stats.idle_closes.fetch_add(1, Relaxed);
+                if error == Error::ConnectTimeout {
+                    state.retry.connect_timed_out();
+                }
+                if self.resident {
+                    self.rest(state, idle.after_loss()).await;
+                }
                 continue;
             }
             let delay = match error {
@@ -280,6 +312,7 @@ impl Worker {
                         &mut state.ledger,
                         &mut self.rx,
                         &self.wake,
+                        self.resident,
                         self.net.wait(),
                     )
                     .await
@@ -330,16 +363,24 @@ impl Worker {
                 return Err(Error::RetryBudget);
             }
             if !delay.is_zero() {
-                match interruptible(&mut state.ledger, &mut self.rx, &self.wake, async {
+                let pause = async {
                     sleep(delay).await;
                     Ok(())
-                })
-                .await
+                };
+                match interruptible(&mut state.ledger, &mut self.rx, &self.wake, false, pause).await
                 {
                     Ok(()) | Err(Error::Cancelled) => (),
                     Err(e) => return Err(e),
                 }
             }
+        }
+    }
+
+    /// Wait before the next idle redial. A new request does not wait for it.
+    async fn rest(&mut self, state: &mut State, delay: Duration) {
+        tokio::select! {
+            _=sleep(delay)=>(),
+            Some(call)=self.rx.recv()=>state.ledger.push(call),
         }
     }
 
@@ -361,14 +402,22 @@ impl Worker {
                 return Err(Error::KeyExpired);
             }
             let now = Instant::now();
-            if !state.ledger.busy() {
-                state.watch.idle();
+            let idle = !state.ledger.busy();
+            if idle {
+                state.failures = 0;
+                if !self.resident {
+                    state.watch.idle();
+                }
             }
+            let ping_at = state.watch.ping_at().filter(|_| idle && self.resident);
             let (blocked, _) = self.net.guard.status()?;
             let waiting = blocked > now;
             if !waiting {
-                if state.ledger.busy() && state.watch.expired(now) {
+                if state.watch.expired(now) {
                     return Err(Error::ReceiveTimeout);
+                }
+                if ping_at.is_some_and(|t| t <= now) {
+                    state.ledger.ping();
                 }
                 if let Some(frame) = state.ledger.send(temp, &self.net)? {
                     wire.write(&frame.bytes, &self.net).await?;
@@ -386,7 +435,8 @@ impl Worker {
                     .ledger
                     .deadline()
                     .into_iter()
-                    .chain(state.watch.deadline().filter(|_| state.ledger.busy()))
+                    .chain(state.watch.deadline())
+                    .chain(ping_at)
                     .min()
                     .unwrap_or(now + Duration::from_secs(60))
             };

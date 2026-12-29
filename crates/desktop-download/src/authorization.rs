@@ -316,7 +316,12 @@ async fn bind(
                 }
                 match reply.event {
                     Event::Rpc(id, result) if id == stamp.id => {
-                        let data = result.map_err(|e| net.observed(e))?;
+                        // A rejected login stops the account only when a file
+                        // gets this answer, not for an early connection.
+                        let data = result.map_err(|e| match e {
+                            Error::AuthorizationLost => e,
+                            _ => net.observed(e),
+                        })?;
                         // A matched BoolTrue alone authenticates this slot. It never
                         // sets the subsequent business layer initialization flag.
                         if data != 0x997275b5u32.to_le_bytes() {
@@ -365,7 +370,7 @@ mod tests {
     use super::*;
     use crate::{
         loopback::{Peer, plan},
-        policy::tests::test_net,
+        policy::tests::{stoppable_net, test_net},
     };
     use tokio::net::TcpListener;
 
@@ -409,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn bind_bad_salt_restarts_unpublished_session_and_rejects_invalid_permanent_key() {
         for invalid in [false, true] {
-            let net = test_net();
+            let net = stoppable_net(Duration::ZERO);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let route = plan(listener.local_addr().unwrap()).route;
             let server = tokio::spawn(async move {
@@ -456,6 +461,10 @@ mod tests {
             server.await.unwrap();
             if invalid {
                 assert!(matches!(result, Err(Error::AuthorizationLost)));
+                assert!(
+                    net.ready().is_ok(),
+                    "an early bind must not stop the account"
+                );
             } else {
                 assert!(result.is_ok());
             }

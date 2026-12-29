@@ -195,6 +195,26 @@ impl Peer {
             }
         }
     }
+    /// Answer the next keep-alive. Returns the last server message ID.
+    pub async fn pong(&mut self) -> i64 {
+        let ping = <tl::functions::Ping as tl::Identifiable>::CONSTRUCTOR_ID.to_le_bytes();
+        loop {
+            let mut frame = self.read().await.expect("stream lost a keep-alive");
+            let key = AuthKey::from_bytes([7; 256]);
+            let body = grammers_crypto::decrypt_data_v2(&mut frame, &key).unwrap();
+            self.session = val(&body[8..]);
+            // The header of a message holds its ID, sequence and length.
+            if let Some(at) = body.windows(4).position(|w| w == ping) {
+                let msg = tl::types::Pong {
+                    msg_id: val(&body[at - 16..]),
+                    ping_id: val(&body[at + 4..]),
+                };
+                let bytes = self.encrypt(&tl::enums::Pong::Pong(msg).to_bytes());
+                self.send(&bytes).await;
+                return self.last;
+            }
+        }
+    }
     pub fn encrypt(&mut self, body: &[u8]) -> Vec<u8> {
         self.last += 4;
         let key = AuthKey::from_bytes([7; 256]);
@@ -274,9 +294,13 @@ async fn cold_worker_waits_inside_acquire_and_only_surfaces_exhausted_io() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let plan = plan(listener.local_addr().unwrap());
         let net = test_net();
-        let link = Link::open(plan, net.clone(), Arc::new(Keyring::default()), || {
-            panic!("no file yet")
-        });
+        let link = Link::open(
+            plan,
+            net.clone(),
+            Arc::new(Keyring::default()),
+            false,
+            || panic!("no file yet"),
+        );
         let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
         // The probe was written while the account was ready. A different
         // connection reports a wait just before the real key exchange.
@@ -324,6 +348,7 @@ async fn cold_worker_retries_one_dial_timeout_but_fails_closed_on_wrong_nonce() 
             plan(listener.local_addr().unwrap()),
             net.clone(),
             Arc::new(Keyring::default()),
+            false,
             || panic!("no file yet"),
         );
         let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
@@ -344,7 +369,7 @@ async fn eof_after_ack_and_partial_frame_resumes_the_same_request() {
     let keys = Arc::new(Keyring::default());
     seed(&keys, &plan);
     let net = test_net();
-    let link = Link::open(plan, net.clone(), keys, || {
+    let link = Link::open(plan, net.clone(), keys, false, || {
         panic!("EOF is not a receive timeout")
     });
     let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
@@ -391,6 +416,51 @@ async fn eof_after_ack_and_partial_frame_resumes_the_same_request() {
 }
 
 #[tokio::test]
+async fn idle_redials_slow_down_but_a_request_dials_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plan = plan(listener.local_addr().unwrap());
+    let keys = Arc::new(Keyring::default());
+    seed(&keys, &plan);
+    let net = test_net();
+    let link = Link::open(plan, net.clone(), keys, true, || panic!());
+    let soon = Duration::from_secs(1);
+    for _ in 0..5 {
+        drop(timeout(2 * soon, listener.accept()).await.unwrap());
+    }
+    assert!(timeout(soon / 2, listener.accept()).await.is_err());
+    let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
+    let mut peer = timeout(soon, Peer::accept(&listener, true)).await.unwrap();
+    let request = peer.requests().await.unwrap().pop().unwrap();
+    peer.respond(request.id, vec![7; PART]).await;
+    assert!(matches!(reply.get().await, Ok(Answer::Bytes(_))));
+    let s = net.stats.snapshot();
+    assert_eq!((s.idle_closes, s.media_io + s.media_eof), (5, 0));
+}
+
+#[tokio::test]
+async fn a_request_gets_every_key_attempt_after_background_failures() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plan = plan(listener.local_addr().unwrap());
+    let link = Link::open(plan, test_net(), Arc::default(), true, || panic!());
+    for _ in 0..4 {
+        drop(listener.accept().await.unwrap());
+    }
+    let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
+    let mut attempts = 0;
+    let refuse = async {
+        loop {
+            drop(listener.accept().await.unwrap());
+            attempts += 1;
+        }
+    };
+    tokio::select! {
+        _ = refuse => unreachable!(),
+        result = reply.get() => assert!(result.is_err()),
+    }
+    assert!(attempts >= 5, "{attempts}");
+}
+
+#[tokio::test]
 async fn wrong_nonce_never_reaches_encrypted_io() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let plan = plan(listener.local_addr().unwrap());
@@ -413,7 +483,7 @@ async fn cancelling_during_a_server_pause_never_sends_after_the_pause() {
     seed(&keys, &plan);
     let net = test_net();
     net.observed(Error::Wait(60));
-    let link = Link::open(plan, net.clone(), keys, || panic!());
+    let link = Link::open(plan, net.clone(), keys, false, || panic!());
     let rx = link.submit(ReadPart::source(location(), 0)).unwrap();
     tokio::task::yield_now().await;
     drop(rx);
@@ -447,7 +517,7 @@ async fn wire_limit_persists_before_the_request_returns() {
     let keys = Arc::new(Keyring::default());
     seed(&keys, &plan);
     let net = test_net();
-    let link = Link::open(plan, net.clone(), keys, || panic!());
+    let link = Link::open(plan, net.clone(), keys, false, || panic!());
     let rx = link.submit(ReadPart::source(location(), 0)).unwrap();
     let server = tokio::spawn(async move {
         let mut p = Peer::accept(&listener, true).await;
@@ -470,7 +540,7 @@ async fn a_rejected_plain_probe_keeps_the_shared_key() {
     let keys = Arc::new(Keyring::default());
     seed(&keys, &plan);
     let net = test_net();
-    let link = Link::open(plan, net.clone(), keys, || panic!());
+    let link = Link::open(plan, net.clone(), keys, false, || panic!());
     let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
     timeout(Duration::from_secs(4), async {
         let (mut rejected, _) = Peer::open(&listener, -4).await;
@@ -493,7 +563,9 @@ async fn terminal_failure_interrupts_an_established_silent_link() {
     let keys = Arc::new(Keyring::default());
     seed(&keys, &plan);
     let net = crate::policy::tests::stoppable_net(Duration::ZERO);
-    let link = Link::open(plan, net.clone(), keys, || panic!("unexpected timeout"));
+    let link = Link::open(plan, net.clone(), keys, false, || {
+        panic!("unexpected timeout")
+    });
     let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
     let mut peer = timeout(Duration::from_secs(4), Peer::accept(&listener, true))
         .await
