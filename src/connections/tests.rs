@@ -250,3 +250,52 @@ async fn a_publication_only_arms_after_cooldown_and_pacing() {
     ));
     assert!(!broken.started());
 }
+
+#[tokio::test]
+async fn a_send_in_flight_gets_the_longer_silence() {
+    use grammers_client::sender::PoolWatch;
+    let (client, session) = offline_client();
+    let pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    let gate = Gate(Arc::downgrade(&pool.shared));
+    let seconds = || match gate.pool_watch() {
+        PoolWatch::Running { silence, .. } => silence.as_secs(),
+        _ => panic!("the pool is running"),
+    };
+    let sent = pool.publish_rpc(|| Ok(async { Ok(seconds()) })).await;
+    assert!(matches!(sent, Ok(64)));
+    let asked = pool.query_rpc(|| async { Ok(seconds()) }).await;
+    assert!(matches!(asked, Ok(15)));
+}
+
+#[tokio::test]
+async fn a_lost_main_connection_is_tried_again_after_a_failed_attempt() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(address) = server.local_addr().unwrap() else {
+        panic!("an IPv4 listener")
+    };
+    let mut data = grammers_session::SessionData::default();
+    let home = data.home_dc;
+    let dc = data.dc_options.get_mut(&home).unwrap();
+    (dc.ipv4, dc.auth_key) = (address, Some([7; 256]));
+    let session = Arc::new(MemorySession::from(data));
+    let params = grammers_client::sender::ConnectionParams {
+        retry_policy: Box::new(grammers_client::sender::NoRetries),
+        ..Default::default()
+    };
+    let sender = grammers_client::SenderPool::with_configuration(session.clone(), 1, params);
+    let pool = FilePool::new(Client::new(sender.handle), session, 1, None, 1).unwrap();
+    let runner = tokio::spawn(sender.runner.run());
+    let (lost, updates) = mpsc::channel(1);
+    lost.send(UpdatesLike::ConnectionClosed).await.unwrap();
+    let reconnects = async {
+        // Hang up on the first attempt. There must be a second.
+        for _ in 0..2 {
+            drop(server.accept().await.unwrap());
+        }
+    };
+    tokio::select! {
+        never = pool.keep_main_open(updates) => match never {},
+        result = tokio::time::timeout(Duration::from_secs(10), reconnects) => result.unwrap(),
+    }
+    runner.abort();
+}

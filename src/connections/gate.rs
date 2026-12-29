@@ -1,9 +1,9 @@
 //! Decode-time server signals and first-write admission shared by all senders.
 //! No network awaits while the shared state lock is held.
 use super::{
-    AUTO_WAIT_BUDGET, Duration, Gate, Instant, InvocationError, RequestGate, SLOW, Shared,
+    AUTO_WAIT_BUDGET, Arc, Duration, Gate, Instant, InvocationError, RequestGate, SLOW, Shared,
 };
-use grammers_client::sender::PoolWatch;
+use grammers_client::sender::{PING_DELAY, PoolWatch};
 
 impl RequestGate for Gate {
     fn pool_watch(&self) -> PoolWatch {
@@ -14,8 +14,15 @@ impl RequestGate for Gate {
         if state.fatal.is_some() {
             return PoolWatch::Stopped;
         }
+        // See `FilePool::patience`. Otherwise allow 10 seconds for the answer
+        // to a ping.
+        let patient = Arc::strong_count(&shared.patience) > 1;
         PoolWatch::Running {
-            silence: Duration::from_secs(64),
+            silence: if patient {
+                Duration::from_secs(64)
+            } else {
+                PING_DELAY + Duration::from_secs(10)
+            },
             total_pause: state.pause_total,
             paused_until: (state.paused_until > Instant::now()).then_some(state.paused_until),
         }

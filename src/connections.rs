@@ -8,17 +8,18 @@ use grammers_client::{
     sender::{RequestGate, SenderPoolRunner},
     tl,
 };
-use grammers_session::{Session, storages::MemorySession, types::DcOption};
+use grammers_session::{Session, storages::MemorySession, types::DcOption, updates::UpdatesLike};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    convert::Infallible,
     future::Future,
     path::Path,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, OnceCell},
+    sync::{Mutex as AsyncMutex, Notify, OnceCell, mpsc},
     time::{Instant, timeout_at},
 };
 
@@ -83,6 +84,7 @@ struct Shared {
     state: Mutex<State>,
     available: Notify,
     stopped: Notify,
+    patience: Arc<()>,
 }
 
 // The media runner can outlive a cancelled permit. Avoid a strong cycle
@@ -144,6 +146,7 @@ impl FilePool {
                 }),
                 available: Notify::new(),
                 stopped: Notify::new(),
+                patience: Arc::default(),
             }),
         })
     }
@@ -165,6 +168,41 @@ impl FilePool {
         runner.set_salt_store(self.salts.clone());
         self.control_observed = true;
         Ok(())
+    }
+
+    /// While held, the main connection survives a longer silence. A send must
+    /// not be repeated, so give its reply every chance. A large upload part
+    /// can also take long to leave before anything comes back.
+    #[must_use]
+    pub fn patience(&self) -> Arc<()> {
+        self.shared.patience.clone()
+    }
+
+    /// Updates are not used here. Only watch for the loss of the main
+    /// connection and open it again, so the next link need not wait for it.
+    pub async fn keep_main_open(&self, mut updates: mpsc::Receiver<UpdatesLike>) -> Infallible {
+        let (mut wait, mut opened) = (0, Instant::now());
+        while let Some(update) = updates.recv().await {
+            if !matches!(update, UpdatesLike::ConnectionClosed) {
+                continue;
+            }
+            // Slow down as well when each new connection is lost at once.
+            if opened.elapsed() >= Duration::from_secs(64) {
+                wait = 0;
+            }
+            while self.check_session().is_ok() {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                wait = (wait * 2).clamp(1, 64);
+                let ping = tl::functions::Ping { ping_id: 0 };
+                let open = self.query_rpc(|| self.main.invoke(&ping));
+                let open = self.control_timeout(Duration::from_secs(20), open).await;
+                if matches!(open, Ok(Ok(_))) {
+                    opened = Instant::now();
+                    break;
+                }
+            }
+        }
+        std::future::pending().await
     }
 
     pub fn check_session(&self) -> Result<()> {
@@ -397,6 +435,7 @@ impl FilePool {
     where
         F: Future<Output = std::result::Result<T, InvocationError>>,
     {
+        let _patience = self.patience();
         self.invoke_control(None, Pacer::control_deadline, call)
             .await
     }

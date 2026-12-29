@@ -98,7 +98,9 @@ async fn serve_account(
     files.wait_ready().await?;
     let initial = pool.runner.watch_first_setup();
     let _runner = tokio::spawn(pool.runner.run());
+    let patience = files.patience();
     let identity = tokio::time::timeout(Duration::from_secs(60), client.get_me()).await;
+    drop(patience);
     *startup_stage = Some(match *initial.borrow() {
         "connected" => "get_me",
         label => label,
@@ -125,13 +127,16 @@ async fn serve_account(
     }
 
     let user = tdl_rust::user::Account::new(&client, &files, &session, me).await?;
-    ipc::serve(
+    let serve = ipc::serve(
         user,
         setup.ok_or("missing_handshake")?,
         &req,
         persistence.as_ref(),
-    )
-    .await?;
+    );
+    tokio::select! {
+        result = serve => result?,
+        never = files.keep_main_open(pool.updates) => match never {},
+    }
     Ok(None)
 }
 

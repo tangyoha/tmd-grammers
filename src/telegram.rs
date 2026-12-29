@@ -60,7 +60,15 @@ where
             Err(ControlError::Rpc(error)) => error,
         };
         let InvocationError::Rpc(r) = &error else {
-            return Err(classify(error));
+            let category = classify(error);
+            // The main connection was lost. The next call opens a new one.
+            if category == "network"
+                && let Some(ms) = backoff.next()
+            {
+                delay(Duration::from_millis(ms)).await;
+                continue;
+            }
+            return Err(category);
         };
         // Only idempotent reads and staging a file (fixed id and part) may
         // use this policy. Never use it to publish messages or log in.
@@ -416,8 +424,13 @@ mod tests {
     #[tokio::test]
     async fn transient_metadata_errors_can_recover() {
         let (_, pool) = offline_pool();
-        for (code, name) in [(400, "TIMEOUT"), (500, "INTERNAL"), (503, "UNAVAILABLE")] {
-            let mut replies = [Err(rpc(code, name)), Ok(19)].into_iter();
+        for error in [
+            rpc(400, "TIMEOUT"),
+            rpc(500, "INTERNAL"),
+            rpc(503, "UNAVAILABLE"),
+            InvocationError::Io(std::io::ErrorKind::TimedOut.into()),
+        ] {
+            let mut replies = [Err(error), Ok(19)].into_iter();
             let result = metadata_rpc(
                 &pool,
                 "resolve_rpc_call_fail",
