@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .client import DownloadCancelled, DownloadResult, _EXECUTABLE
+from .publish import publish, recover
 from .protocol import Connection, PipeLost, SendUnknown, UserError, decimal
 
 _FATAL = frozenset(
@@ -391,8 +392,12 @@ class UserClient:
         cancelled=None,
         paused=None,
         write=False,
+        prepare=None,
         before_write=None,
     ):
+        # An old receipt or a late prepare reply must never authorize a new
+        # send after cancellation. Only the actual send needs its terminal reply.
+        keep_reply = write and request["op"] == "send"
         for attempt in range(2):
             if cancelled and cancelled():
                 raise DownloadCancelled("cancelled")
@@ -406,17 +411,24 @@ class UserClient:
             # submit may lose the pipe while queued behind the writer lock.
             # Only its synchronous pre-write hook crosses the ambiguity boundary.
             dispatched = False
+            future = None
 
             def mark_dispatch():
                 nonlocal dispatched
+                dispatched = True
                 if before_write is not None:
                     before_write()
-                dispatched = True
 
             try:
-                number, future, interrupted = await c.submit(
-                    request, progress, mark_dispatch if write else before_write
+                submission = await c.submit(
+                    request,
+                    progress,
+                    mark_dispatch if write else before_write,
+                    prepare=prepare,
                 )
+                if submission is None:
+                    return None
+                number, future, interrupted = submission
                 started = heartbeat = time.monotonic()
                 health = None
                 try:
@@ -429,7 +441,10 @@ class UserClient:
                             or (cancelled and cancelled())
                             or (paused and paused())
                         ):
-                            return await c.cancel(number, future, propagate=not write)
+                            reply = await c.cancel(number, future, propagate=not keep_reply)
+                            if request["op"] == "send_prepare":
+                                raise DownloadCancelled("cancelled")
+                            return reply
                         if timeout and now - started >= timeout:
                             try:
                                 return await c.cancel(number, future)
@@ -464,16 +479,22 @@ class UserClient:
                 except asyncio.CancelledError:
                     try:
                         result = await c.cancel(number, future)
-                        if write:
+                        if keep_reply:
                             return result
                     except UserError as error:
-                        if write or str(error) in _FATAL:
+                        if keep_reply or str(error) in _FATAL:
                             raise
                     raise
                 finally:
                     if health:
                         health.cancel()
-                        await asyncio.gather(health, return_exceptions=True)
+                        try:
+                            await asyncio.gather(health, return_exceptions=True)
+                        except asyncio.CancelledError:
+                            # Once a write has a terminal result, cancellation
+                            # during ping cleanup must not replace its receipt.
+                            if not keep_reply or not future.done():
+                                raise
             except PipeLost as exc:
                 if write:
                     if not dispatched:
@@ -487,11 +508,15 @@ class UserClient:
                 if str(exc) in _FATAL:
                     self._fatal = str(exc)
                     c._fail(exc)
-                if (
-                    write
-                    and dispatched
-                    and str(exc)
-                    in {
+                # Only the terminal error of this request can prove rejection.
+                # An identically named callback, ping or broadcast error cannot.
+                if write and dispatched and (
+                    future is None
+                    or not future.done()
+                    or future.cancelled()
+                    or future.exception() is not exc
+                    or exc._broadcast
+                    or str(exc) in {
                         "timeout",
                         "cancelled",
                         "protocol",
@@ -835,6 +860,11 @@ class UserClient:
                     result["reused_bytes"],
                 )
 
+    async def recover_tickets(self, journal):
+        """Settle durable receipts before an application scans its pending tasks."""
+        async with self._writes:
+            await recover(self, journal)
+
     async def deliver(
         self,
         journal,
@@ -851,10 +881,10 @@ class UserClient:
         cleanup=False,
         retry=False,
     ):
-        """Persist before dispatch. An ambiguous write is never repeated automatically.
+        """Stage without charging. Ambiguous sends require manual review.
 
-        retry=True lets the caller send members without a receipt again, under
-        their first random IDs. The caller limits how often it does so.
+        Uploads always keep their local files. The legacy cleanup=True option
+        reports retained member IDs without requesting file deletion.
         """
         source = str(decimal(peer(source)))
         target = str(decimal(peer(target)))
@@ -877,117 +907,14 @@ class UserClient:
             reply=reply,
         )
         async with self._writes:
-            await self._get()
-            if journal.account != int(self.identity["id"]) or journal.binding not in (
-                None,
-                self.binding,
-            ):
-                raise UserError("account_mismatch")
-            if cancelled and cancelled():
-                raise DownloadCancelled("cancelled")
-            key, body, ids = journal.begin(payload, retry=retry)
-            if body is not None:
-                # A source constraint guards the RPC, not the user's delivery
-                # intent. Preserve fingerprints and random IDs from prior runs.
-                if source_topic is not None:
-                    body["source_scope"] = {"id": source_topic, "forum": True}
-                submitted = False
-
-                def dispatch():
-                    nonlocal submitted
-                    if cancelled and cancelled():
-                        raise DownloadCancelled("cancelled")
-                    submitted = True
-
-                try:
-                    receipt = await self._call(
-                        {"op": "send", "args": body},
-                        write=True,
-                        before_write=dispatch,
-                        timeout=None,
-                        cancelled=cancelled,
-                        progress=progress,
-                    )
-                except BaseException as exc:
-                    if not submitted or (
-                        isinstance(exc, UserError)
-                        and str(exc) in ("flood_wait", "send_not_sent")
-                    ):
-                        journal.finish(key, retryable=True)
-                        raise
-                    rejected = isinstance(exc, UserError) and str(exc) in {
-                        "invalid_delivery",
-                        "invalid_upload_size",
-                        "no_message",
-                        "invalid_album",
-                        "invalid_topic",
-                        "invalid_entity",
-                        "source_changed",
-                        "media_changed",
-                        "text_forbidden",
-                        "media_forbidden",
-                        "content_protected",
-                        "write_forbidden",
-                        "caption_too_long",
-                        "text_too_long",
-                        "send_rejected",
-                        "upload_rejected",
-                        "missing_receipt",
-                        "sha256_mismatch",
-                        "size_mismatch",
-                        "unsupported_media",
-                        "unsupported_message",
-                        "empty_text",
-                        "request_too_large",
-                        "missing_output",
-                        "unsafe_file",
-                        "unsafe_path",
-                        "invalid_request",
-                        "invalid_mention",
-                        "no_media",
-                        "upload_unconfirmed",
-                        "read_upload",
-                    }
-                    if isinstance(exc, UserError) and str(exc) == "send_cancelled":
-                        journal.finish(key, retryable=True)
-                        raise DownloadCancelled("cancelled") from None
-                    journal.finish(key, rejected=rejected)
-                    if not rejected and isinstance(exc, Exception):
-                        raise SendUnknown("send_unknown") from None
-                    raise
-                ids = receipt.get("ids") if isinstance(receipt, dict) else None
-                if (
-                    journal.finish(key, ids if isinstance(ids, list) else [])
-                    != "confirmed"
-                ):
-                    raise SendUnknown("send_unknown")
-            retained = []
-            if cleanup is True and mode == "upload" and not (cancelled and cancelled()):
-                relocated = body is None and not journal.matches_original(key, payload)
-                for m in payload["members"]:
-                    if relocated:
-                        retained.append(m["message_id"])
-                        continue
-                    try:
-                        item = dict(
-                            peer=source,
-                            message_id=m["message_id"],
-                            media_id=m["media_id"],
-                            size=m["size"],
-                            path=m["file"]["path"],
-                        )
-                        ack = await self._call(
-                            {
-                                "op": "cleanup",
-                                "args": {"item": item, "sha256": m["file"]["sha256"]},
-                            },
-                            write=True,
-                            timeout=None,
-                        )
-                        if ack is not True:
-                            retained.append(m["message_id"])
-                    except (UserError, DownloadCancelled, OSError):
-                        retained.append(m["message_id"])
+            key, ids, duplicate = await publish(
+                self, journal, payload, source_topic, retry, cancelled, progress
+            )
+            retained = (
+                [m["message_id"] for m in payload["members"]]
+                if cleanup is True and mode == "upload"
+                else []
+            )
             return dict(
-                operation_id=key, ids=ids, duplicate=body is None, retained=retained
+                operation_id=key, ids=ids, duplicate=duplicate, retained=retained
             )

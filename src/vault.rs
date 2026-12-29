@@ -157,9 +157,13 @@ fn check_key_name(dir: &Path, path: &Path) -> Result<()> {
     ];
     // Compare directory identity, including macOS /var and /private/var aliases.
     // This check can only reject a key; load_key still checks every component.
-    if reserved
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(std::ffi::OsStr::new(n)))
+    if name
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .starts_with("grammers-publish-")
+        || reserved
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(std::ffi::OsStr::new(n)))
     {
         let profile = dir.metadata().map_err(|_| "unsafe_profile")?;
         if let Ok(parent) = path.parent().ok_or("invalid_key_file")?.metadata()
@@ -233,6 +237,7 @@ mod tests {
             "grammers-media.dpapi",
             "grammers-cooldown-ms.pending",
             "grammers-peers.dpapi",
+            "Grammers-Publish-123.dpapi",
             "grammers-salts.dpapi",
         ] {
             assert_eq!(

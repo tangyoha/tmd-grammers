@@ -1,11 +1,10 @@
 //! Explicit local repair for a pre-0.3 publication that left two NTFS names.
 //! Not available over IPC. Neither the profile nor the user session is read.
-use super::{download::receipt, paths};
+use super::{download, paths};
 use crate::{Result, queue};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Read,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     ptr::null_mut,
@@ -71,16 +70,12 @@ pub(crate) fn repair(
     let locked = paths::Root::open_scoped(root, profile, false)?;
     let output = locked.output(relative, false)?;
     let name = &output.path;
-    let mut digest_file = paths::regular(&receipt(name, key))?.ok_or("missing_receipt")?;
-    let mut expected = String::new();
-    (&mut digest_file)
-        .take(65)
-        .read_to_string(&mut expected)
-        .map_err(|_| "invalid_receipt")?;
-    if expected.len() != 64 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("invalid_receipt");
-    }
-    expected.make_ascii_lowercase();
+    let expected = download::expected_digest(&locked.receipts(false)?, name, key)
+        .map_err(|err| match err {
+            "read_queue_hash" | "invalid_queue_hash" => "invalid_receipt",
+            other => other,
+        })?
+        .ok_or("missing_receipt")?;
     let size = fs::symlink_metadata(name)
         .map_err(|_| "missing_output")?
         .len();
@@ -146,11 +141,13 @@ mod tests {
             data.len() as u64,
             256 << 10,
         );
-        let receipt = receipt(&dest, &key);
+        let receipt = download::receipt(&dest, &key);
         fs::write(&dest, data).unwrap();
         fs::hard_link(&dest, &alias).unwrap();
         let run = |apply| repair(&dir, &profile, "example.iso", &key, apply);
         assert_eq!(run(true), Err("missing_receipt"));
+        fs::write(&receipt, "invalid").unwrap();
+        assert_eq!(run(true), Err("invalid_receipt"));
         fs::write(&receipt, "0".repeat(64)).unwrap();
         assert_eq!(run(true), Err("sha256_mismatch"));
         fs::write(&receipt, format!("{:x}", Sha256::digest(data))).unwrap();
@@ -170,9 +167,13 @@ mod tests {
         assert!(alias.exists());
         run(false).unwrap();
         assert!(dest.exists() && alias.exists());
+        let meta = dir.join(".tdl-meta");
+        fs::create_dir(&meta).unwrap();
+        let central = meta.join(receipt.file_name().unwrap());
+        fs::rename(&receipt, &central).unwrap();
         run(true).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), data);
-        assert!(!alias.exists() && receipt.exists());
+        assert!(!alias.exists() && central.exists());
         assert_eq!(run(true), Err("missing_alias"));
         fs::write(&alias, data).unwrap();
         fs::hard_link(&alias, &extra).unwrap();
