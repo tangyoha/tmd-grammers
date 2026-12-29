@@ -89,38 +89,6 @@ impl FilePool {
         Ok(engine)
     }
 
-    /// A hint may use an already confirmed DC authorization. Never discover
-    /// routes, export/import, or wait behind an authorization change for it.
-    pub fn prepare_desktop(&self, engine: &desktop::Engine, dc: i32) -> bool {
-        let Some(options) = self.desktop.options.get() else {
-            return false;
-        };
-        let Ok(_guard) = self.init_for(dc).try_lock_owned() else {
-            return false;
-        };
-        let Ok(home) = self.session.home_dc_id() else {
-            return false;
-        };
-        let home = dc == home;
-        let key = if home {
-            self.dc_key(dc).ok()
-        } else if self.desktop.check_import(dc).is_ok() {
-            self.remembered_key(dc).ok().flatten()
-        } else {
-            None
-        };
-        let Some(key) = key else { return false };
-        engine.prepare(
-            dc,
-            options,
-            desktop::Access {
-                key,
-                version: self.desktop.epoch(dc),
-                home,
-            },
-        )
-    }
-
     pub(crate) async fn desktop_config(&self) -> desktop::Result<Vec<tl::enums::DcOption>> {
         let options = self
             .desktop
@@ -223,40 +191,6 @@ mod tests {
         assert_eq!(pool.check_session(), Err("flood_wait"));
         assert_eq!(pool.report()["cooldown_ms"], 305_000);
         assert_eq!(guard.status(), Err(desktop::Error::Host("flood_wait")));
-    }
-
-    #[tokio::test]
-    async fn preparation_is_cache_only_and_never_competes_with_an_import() {
-        let pool = pool();
-        let engine = pool.desktop_engine(128, None).unwrap();
-        let home = pool.session.home_dc_id().unwrap();
-        let foreign = if home == 2 { 3 } else { 2 };
-        assert!(!pool.prepare_desktop(&engine, home));
-        let opts: Vec<_> = [home, foreign]
-            .into_iter()
-            .map(|id| {
-                tl::enums::DcOption::Option(tl::types::DcOption {
-                    id,
-                    ip_address: "127.0.0.1".into(),
-                    port: 1,
-                    ipv6: false,
-                    tcpo_only: true,
-                    media_only: true,
-                    cdn: false,
-                    r#static: true,
-                    secret: None,
-                    this_port_only: false,
-                })
-            })
-            .collect();
-        pool.seed_routes(&opts);
-        assert!(!pool.prepare_desktop(&engine, foreign));
-        let busy = pool.init_for(home).lock_owned().await;
-        assert!(!pool.prepare_desktop(&engine, home));
-        drop(busy);
-        assert!(pool.prepare_desktop(&engine, home));
-        assert!(!pool.prepare_desktop(&engine, home));
-        assert_eq!(engine.snapshot().file_requests, 0);
     }
 
     #[tokio::test]

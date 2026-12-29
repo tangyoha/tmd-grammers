@@ -92,7 +92,6 @@ struct Service<'a> {
     peer_cache_error: std::cell::Cell<bool>,
     budget: queue::RetryBudget,
     paths: download::Reservations,
-    hints: download::Hints,
     cleanup_pending: std::cell::Cell<u64>,
 }
 
@@ -115,14 +114,7 @@ impl Service<'_> {
             }
             Query::Messages { peer, ids } => {
                 let d = user.resolve(&peer).await?;
-                let rows = user.messages(&d, &ids).await?;
-                // Only a lookup of one message comes right before its download.
-                if let [Some(row)] = &rows[..]
-                    && let Some(media) = &row.media
-                {
-                    self.hints.observe(media);
-                }
-                json!(rows)
+                json!(user.messages(&d, &ids).await?)
             }
             Query::History { peer, page } => json!(user.history(&peer, page).await?),
             Query::ForumTopics { peer, page } => json!(user.forum_topics(&peer, page).await?),
@@ -324,7 +316,6 @@ pub(super) async fn serve(
         part_size,
         budget: queue::RetryBudget::default(),
         paths: Default::default(),
-        hints: Default::default(),
         cleanup_pending: Default::default(),
         peer_cache_error: std::cell::Cell::new(false),
         cache,

@@ -16,32 +16,25 @@ fn pattern(offset: u64, n: usize) -> Vec<u8> {
 }
 
 async fn serve(listener: TcpListener) -> HashSet<i64> {
-    // One of four initial sessions suffers an ACK + disconnect followed by
-    // a silent reconnect. The other three must continue making progress.
+    // Reject the first two physical connections, then allow the original
+    // logical session to recover and the DC to expand normally.
     let mut a = Peer::accept(&listener, true).await;
-    let initial = a.batch(8).await;
-    let mut others = Vec::new();
-    for _ in 1..4 {
-        others.push(Peer::accept(&listener, true).await);
-    }
+    let initial = a.batch(4).await;
     let last = a.ack_and_disconnect(&initial).await;
 
     let mut b = Peer::accept(&listener, true).await;
-    let replay = b.batch(8).await;
+    let replay = b.batch(4).await;
     assert_eq!(replay, initial);
-    let silent = tokio::spawn(async move {
-        tokio::io::copy(&mut b.io, &mut tokio::io::sink())
-            .await
-            .unwrap();
-    });
+    // Remain connected and read, but never send a response. The client alone
+    // must decide to abandon the stream on its receive deadline.
+    tokio::io::copy(&mut b.io, &mut tokio::io::sink())
+        .await
+        .unwrap();
 
     let mut peers = JoinSet::new();
     let initial = Arc::new(initial);
     for _ in 0..crate::MAX_SESSIONS {
-        let mut peer = match others.pop() {
-            Some(peer) => peer,
-            None => Peer::accept(&listener, true).await,
-        };
+        let mut peer = Peer::accept(&listener, true).await;
         let initial = initial.clone();
         peers.spawn(async move {
             let mut session = None;
@@ -51,7 +44,7 @@ async fn serve(listener: TcpListener) -> HashSet<i64> {
                 requests.reverse();
                 for r in requests {
                     assert_eq!(*session.get_or_insert(r.session), r.session);
-                    if initial.iter().any(|p| p.offset == r.offset) {
+                    if r.offset < 4 * PART as u64 {
                         assert!(initial.contains(&r));
                         assert!(repeated.insert(r.offset));
                     }
@@ -60,7 +53,7 @@ async fn serve(listener: TcpListener) -> HashSet<i64> {
                 }
             }
             if session == Some(initial[0].session) {
-                assert_eq!(repeated.len(), 8);
+                assert_eq!(repeated.len(), 4);
             }
             session.unwrap()
         });
@@ -70,7 +63,6 @@ async fn serve(listener: TcpListener) -> HashSet<i64> {
         assert!(ids.insert(res.unwrap()));
     }
     assert!(ids.contains(&initial[0].session));
-    silent.await.unwrap();
     ids
 }
 
@@ -117,7 +109,7 @@ async fn whole_354_length_with_ack_disconnect_and_silent_stream() {
     assert_eq!(stats.media_eof + stats.media_io, 1);
     assert_eq!(stats.receive_timeouts, 1);
     assert_eq!(stats.socket_reconnects, 2);
-    assert_eq!(stats.session_replays, 16);
+    assert_eq!(stats.session_replays, 8);
     assert_eq!(stats.file_requests, count + stats.session_replays);
     assert_eq!(stats.verified_bytes, checked);
     assert_eq!(

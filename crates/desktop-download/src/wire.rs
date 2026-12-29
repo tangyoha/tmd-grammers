@@ -129,8 +129,8 @@ impl Route {
             });
         }
         let mut high = self.endpoints.iter().filter(|e| e.is_ipv4()).count();
-        let started = Instant::now();
-        let mut deadline = started + budget;
+        let expiry = Instant::now() + budget;
+        let mut deadline = expiry;
         let mut spare = None;
         let mut last = Error::Io;
         while !race.is_empty() {
@@ -138,9 +138,6 @@ impl Route {
                 _=sleep_until(deadline)=>{last=Error::ConnectTimeout;break}
                 Some((preferred,result))=race.next()=>{
                     high-=usize::from(preferred);
-                    if result.is_ok() && spare.is_none() {
-                        net.dialed(self.zone.id(), started.elapsed());
-                    }
                     match result {
                         Ok(w) if preferred || high==0 =>return Ok(w),
                         Ok(w) if spare.is_none()=>{

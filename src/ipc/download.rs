@@ -134,23 +134,6 @@ fn complete(
     ))
 }
 
-/// Where recently looked up media is stored. A stale entry costs one idle
-/// connection at most, because every download checks its message again.
-#[derive(Default)]
-pub(super) struct Hints(std::cell::RefCell<std::collections::VecDeque<(String, i32)>>);
-impl Hints {
-    pub fn observe(&self, media: &tdl_rust::user::Media) {
-        let mut known = self.0.borrow_mut();
-        known.retain(|(id, _)| *id != media.id);
-        known.push_front((media.id.clone(), media.dc));
-        known.truncate(32);
-    }
-    fn dc(&self, media_id: &str) -> Option<i32> {
-        let known = self.0.borrow();
-        known.iter().find(|(id, _)| id == media_id).map(|x| x.1)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Reservations(std::cell::RefCell<std::collections::HashSet<String>>);
 struct Reservation<'a>(&'a Reservations, String);
@@ -281,12 +264,6 @@ impl Service<'_> {
             .map_err(|_| "read_result")??
             {
                 return Ok(done);
-            }
-            // Dial while the peer and message are checked again below.
-            if item.size >= desktop_download::LARGE_FILE
-                && let Some(dc) = self.hints.dc(&item.media_id)
-            {
-                self.backend.prepare(self.user.pool, dc);
             }
             let accounting = Accounting::default();
             self.budget
@@ -444,37 +421,6 @@ mod tests {
         assert_eq!(stats.retries.get(), 3);
         stats.end_attempt(256, 0);
         assert_eq!(stats.reused(512), 0);
-    }
-    #[test]
-    fn hints_keep_the_latest_place_of_a_few_media() {
-        let hints = Hints::default();
-        let mut media = tdl_rust::user::Media {
-            dc: 4,
-            kind: "document",
-            id: "document:91".into(),
-            size: 1,
-            date: 1,
-            name: None,
-            mime: String::new(),
-            width: None,
-            height: None,
-            duration: None,
-            title: None,
-            performer: None,
-        };
-        // The data center stays inside this process.
-        assert!(json!(&media).get("dc").is_none());
-        hints.observe(&media);
-        media.dc = 2;
-        hints.observe(&media);
-        assert_eq!(hints.dc("document:91"), Some(2));
-        assert_eq!(hints.dc("photo:91"), None);
-        for id in 0..32 {
-            media.id = format!("photo:{id}");
-            hints.observe(&media);
-        }
-        assert_eq!(hints.dc("photo:0"), Some(2));
-        assert_eq!(hints.dc("document:91"), None);
     }
     #[test]
     fn reservations_use_platform_path_rules() {

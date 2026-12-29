@@ -37,7 +37,6 @@ pub(crate) enum Trust {
     Account {
         permanent: Arc<AuthKey>,
         dc: i32,
-        version: u64,
     },
     Cdn(Arc<PublicKeys>),
 }
@@ -46,23 +45,11 @@ pub(crate) struct Plan {
     pub route: Route,
     pub trust: Trust,
 }
-// A successful re-import can use the same permanent key. Neither a prepared
-// socket nor its temporary key is transferable across that boundary.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Tag {
-    key: [u8; 8],
-    version: u64,
-}
 impl Plan {
-    pub fn tag(&self) -> Tag {
+    pub fn tag(&self) -> [u8; 8] {
         match &self.trust {
-            Trust::Account {
-                permanent, version, ..
-            } => Tag {
-                key: permanent.key_id(),
-                version: *version,
-            },
-            Trust::Cdn(_) => Tag::default(),
+            Trust::Account { permanent, .. } => permanent.key_id(),
+            Trust::Cdn(_) => [0; 8],
         }
     }
 }
@@ -71,7 +58,7 @@ pub(crate) struct Temp {
     pub key: AuthKey,
     pub first_salt: i64,
     pub offset: i32,
-    tag: Tag,
+    tag: [u8; 8],
     deadline: Instant,
     valid: AtomicBool,
 }
@@ -88,7 +75,7 @@ impl Temp {
             key,
             first_salt: 17,
             offset: 0,
-            tag: Tag::default(),
+            tag: [0; 8],
             deadline: Instant::now() + Duration::from_secs(86_000),
             valid: AtomicBool::new(true),
         }
@@ -109,7 +96,7 @@ pub(crate) struct Keyring(Mutex<HashMap<Zone, Cell>>);
 
 impl Keyring {
     #[cfg(test)]
-    pub fn seed_local(&self, zone: Zone, tag: Tag) {
+    pub fn seed_local(&self, zone: Zone, tag: [u8; 8]) {
         let mut temp = Temp::testing(AuthKey::from_bytes([7; 256]));
         temp.tag = tag;
         self.0
@@ -119,8 +106,7 @@ impl Keyring {
     }
     pub async fn acquire(&self, plan: &Plan, net: &Net) -> Result<Authorized> {
         match (&plan.trust, plan.route.zone) {
-            // Both purposes bind directly to the permanent key of this DC.
-            // Only a regular fallback needs a regular temporary key.
+            // Both kinds of key bind directly to the permanent key of this DC.
             (Trust::Account { dc, .. }, Zone::Media(n) | Zone::Regular(n)) if *dc == n => {}
             (Trust::Cdn(keys), Zone::Cdn(_)) if !keys.is_empty() => (),
             _ => return Err(Error::Route),
@@ -134,11 +120,7 @@ impl Keyring {
             .clone();
         let mut current = cell.lock().await;
         if let Some(t) = &*current {
-            let tag = plan.tag();
-            if tag.version < t.tag.version {
-                return Err(Error::Unregistered);
-            }
-            if t.live() && t.tag == tag {
+            if t.live() && t.tag == plan.tag() {
                 return Ok(Authorized {
                     temp: t.clone(),
                     start: None,
@@ -226,8 +208,10 @@ async fn exchange(w: &mut Wire, plan: &Plan, net: &Net) -> Result<auth::Finished
 
 async fn create(plan: &Plan, net: &Net, dial: &mut Retry) -> Result<Authorized> {
     net.wait().await?;
-    let budget = dial.connect_timeout(net.dial_hint(plan.route.zone.id()));
-    let mut w = plan.route.connect_for_key(net, budget).await?;
+    let mut w = plan
+        .route
+        .connect_for_key(net, dial.connect_timeout())
+        .await?;
     dial.connected();
     let when = Instant::now();
     let done = timeout(Duration::from_secs(12), exchange(&mut w, plan, net))
@@ -288,9 +272,8 @@ async fn bind_until_ready(
                 session.reset().map_err(|_| Error::Auth)?;
                 net.wait().await?;
                 net.stats.socket_reconnects.fetch_add(1, Relaxed);
-                let budget = Duration::from_secs(1 << attempt);
                 w = route
-                    .connect(net, budget.max(net.dial_hint(route.zone.id())))
+                    .connect(net, Duration::from_secs(2 << attempt))
                     .await?;
             }
             Err(e) => return Err(e),
@@ -516,28 +499,6 @@ mod tests {
         assert!(!fresh.live());
     }
     #[tokio::test]
-    async fn an_old_plan_cannot_revoke_a_reimport_of_the_same_permanent_key() {
-        let net = test_net();
-        let old = plan("127.0.0.1:1".parse().unwrap());
-        let mut new = old.clone();
-        let Trust::Account { version, .. } = &mut new.trust else {
-            unreachable!()
-        };
-        *version += 1;
-        let keys = Keyring::default();
-        keys.seed_local(new.route.zone, new.tag());
-        let first = keys.acquire(&new, &net).await.unwrap();
-        assert!(matches!(
-            keys.acquire(&old, &net).await,
-            Err(Error::Unregistered)
-        ));
-        let last = keys.acquire(&new, &net).await.unwrap();
-        assert!(Arc::ptr_eq(&first.temp, &last.temp));
-        assert!(last.temp.live());
-        assert_eq!(net.stats.snapshot().probes, 0);
-    }
-
-    #[tokio::test]
     async fn wrong_trust_domain_never_connects() {
         let net = crate::policy::tests::test_net();
         let plan = Plan {
@@ -548,7 +509,6 @@ mod tests {
             trust: Trust::Account {
                 permanent: Arc::new(AuthKey::from_bytes([1; 256])),
                 dc: 203,
-                version: 0,
             },
         };
         assert!(matches!(

@@ -36,16 +36,6 @@ pub struct Access {
     pub version: u64,
     pub home: bool,
 }
-impl Access {
-    fn plan(self, dc: i32, route: Route) -> Plan {
-        let trust = Trust::Account {
-            permanent: Arc::new(AuthKey::from_bytes(self.key)),
-            dc,
-            version: self.version,
-        };
-        Plan { route, trust }
-    }
-}
 
 /// Document control plane. An implementation may borrow the IPC account.
 /// No host future is spawned on the network runtime.
@@ -138,15 +128,6 @@ impl<H: Host> Drop for File<'_, H> {
     }
 }
 impl Engine {
-    /// Start one media handshake using an already confirmed authorization.
-    /// This hint never calls the host, waits for a slot or submits a file RPC.
-    pub fn prepare(&self, dc: i32, opts: &[tl::enums::DcOption], access: Access) -> bool {
-        let Ok(route) = Route::choose(opts, Zone::Media(dc), &self.hub.net) else {
-            return false;
-        };
-        self.hub.prepare(&access.plan(dc, route))
-    }
-
     async fn source<H: Host>(
         &self,
         host: &H,
@@ -158,12 +139,15 @@ impl Engine {
         self.hub.net.wait().await?;
         // Do not auto-retry authorization side effects. A server wait still
         // applies to the other workers belonging to this account.
-        let access = host.access(dc, stale).await.map_err(|e| match e {
+        let Access { key, version, home } = host.access(dc, stale).await.map_err(|e| match e {
             Error::Limit(_) | Error::Wait(_) | Error::AuthorizationLost => self.hub.net.observed(e),
             _ => e,
         })?;
-        let (version, home) = (access.version, access.home);
-        Ok((access.plan(dc, route), version, home))
+        let trust = Trust::Account {
+            permanent: Arc::new(AuthKey::from_bytes(key)),
+            dc,
+        };
+        Ok((Plan { route, trust }, version, home))
     }
     pub async fn open<'a, H: Host>(
         &self,
@@ -384,7 +368,6 @@ impl<H: Host> File<'_, H> {
                         v.source.route.zone,
                         offset,
                         fresh,
-                        self.total >= crate::LARGE_FILE && v.cdn.is_none(),
                         || Arc::ptr_eq(&self.current.borrow(), &v),
                     )
                     .await?;

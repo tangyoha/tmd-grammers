@@ -6,8 +6,6 @@ use tokio::time::Instant;
 pub(crate) const IDLE: Duration = Duration::from_secs(15);
 const SLOW: Duration = Duration::from_secs(8);
 const INITIAL: usize = 4 * PART;
-const LARGE_SESSIONS: usize = 4;
-const LARGE_INITIAL: usize = 8 * PART;
 const MAX: usize = PART * WINDOW;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -31,8 +29,6 @@ struct Session {
     outstanding: usize,
     limit: usize,
     good: u16,
-    // First answer of this session. A later reconnect does not reset it.
-    ready: Option<Instant>,
 }
 
 /// The owner removes a ticket before returning its capacity. When a slot is
@@ -41,7 +37,6 @@ struct Session {
 pub(crate) struct Balance {
     live: Vec<Session>,
     maximum: usize,
-    large_started: bool,
     next_generation: u64,
     timeouts: u8,
     last_remove: Option<(usize, Instant)>,
@@ -54,7 +49,6 @@ impl Balance {
         let mut result = Self {
             live: Vec::with_capacity(MAX_SESSIONS),
             maximum: maximum.clamp(1, MAX_SESSIONS),
-            large_started: false,
             next_generation: 0,
             timeouts: 0,
             last_remove: None,
@@ -63,24 +57,6 @@ impl Balance {
         };
         result.append();
         result
-    }
-
-    /// One launch per active period, even if several files share this DC.
-    /// Never undo a retirement or reduce a window learned from actual reads.
-    pub fn start_large(&mut self, requests: usize) {
-        if self.large_started || self.last_remove.is_some() || self.timeouts > 0 {
-            return;
-        }
-        self.large_started = true;
-        let count = LARGE_SESSIONS.min(self.maximum).min(requests);
-        while self.count() < count {
-            self.append();
-        }
-        if count == LARGE_SESSIONS && self.count() == count {
-            for session in &mut self.live {
-                session.limit = session.limit.max(LARGE_INITIAL);
-            }
-        }
     }
 
     fn append(&mut self) {
@@ -94,7 +70,6 @@ impl Balance {
             outstanding: 0,
             limit: INITIAL,
             good: 0,
-            ready: None,
         });
     }
 
@@ -144,11 +119,8 @@ impl Balance {
         if self.in_flight() == 0 {
             self.idle_since = Some(now);
         }
-        if !success {
-            return None;
-        }
-        let ready = *self.live[i].ready.get_or_insert(now);
-        if t.migrated
+        if !success
+            || t.migrated
             || pause != t.pause
             || self.last_remove.is_some_and(|(_, at)| t.since <= at)
             || t.depth > self.live[i].limit
@@ -156,11 +128,6 @@ impl Balance {
             return None;
         }
         if now.saturating_duration_since(t.since) >= SLOW {
-            // Dialing and binding the key are not a slow read. Requests that
-            // waited for them are only late 8 s after the first answer.
-            if now.saturating_duration_since(t.since.max(ready)) < SLOW {
-                return None;
-            }
             return self.timed_out(t.slot, now);
         }
         let session = &mut self.live[i];
@@ -225,7 +192,6 @@ impl Balance {
         }
         let count = self.count();
         self.live.clear();
-        self.large_started = false;
         self.timeouts = 0;
         self.last_remove = None;
         self.consecutive = 0;
@@ -248,47 +214,6 @@ mod tests {
             assert!(b.finish(t, now, true, 0).is_none());
         }
     }
-    #[test]
-    fn large_start_does_not_overrule_feedback_or_propagate_to_new_sessions() {
-        let mut b = Balance::new(8);
-        let now = Instant::now();
-        b.start_large(128);
-        assert_eq!(b.capacity(), 32 * PART);
-        round(&mut b, now);
-        assert_eq!((b.count(), b.capacity()), (5, 40 * PART));
-        let slot = b.live[0].slot;
-        for _ in 0..8 {
-            b.timed_out(slot, now);
-        }
-        b.start_large(128);
-        assert_eq!(b.count(), 3);
-        assert!(b.reap(now + IDLE));
-        assert_eq!(b.capacity(), 12 * PART);
-        b.start_large(128);
-        assert_eq!(b.capacity(), 32 * PART);
-    }
-
-    #[test]
-    fn a_slow_opening_is_not_a_slow_read_but_later_delays_are() {
-        let mut b = Balance::new(8);
-        let now = Instant::now();
-        b.start_large(128);
-        let mut opening = fill(&mut b, now);
-        let late = opening.split_off(28);
-        let ready = now + SLOW;
-        for t in opening {
-            assert!(b.finish(t, ready, true, 0).is_none());
-        }
-        assert_eq!((b.count(), b.capacity(), b.timeouts), (4, 32 * PART, 0));
-        // The last read of each session still arrives 8 s after its first.
-        let last = b.live[3].slot;
-        let removed: Vec<_> = late
-            .into_iter()
-            .filter_map(|t| b.finish(t, ready + SLOW, true, 0))
-            .collect();
-        assert_eq!((removed, b.count()), (vec![last], 3));
-    }
-
     #[test]
     fn a_rehomed_request_never_raises_or_cuts_a_window() {
         let mut b = Balance::new(8);

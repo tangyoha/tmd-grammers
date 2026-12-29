@@ -5,23 +5,11 @@ use tokio::time::Instant;
 const LOW: Duration = Duration::from_secs(4);
 const HIGH: Duration = Duration::from_secs(64);
 const OLD: Duration = Duration::from_secs(192);
-const DIAL_LOW: Duration = Duration::from_secs(1);
-const DIAL_HIGH: Duration = Duration::from_secs(8);
-
-/// The first of 1, 2, 4 and 8 seconds that leaves a quarter to spare.
-pub(crate) fn dial_budget(took: Duration) -> Duration {
-    let enough = took + took / 4;
-    let mut budget = DIAL_LOW;
-    while budget < enough && budget < DIAL_HIGH {
-        budget *= 2;
-    }
-    budget
-}
 
 #[derive(Default)]
 pub(crate) struct Retry {
     losses: u8,
-    dial: Duration,
+    dials: u8,
 }
 
 impl Retry {
@@ -33,16 +21,16 @@ impl Retry {
         self.losses = self.losses.saturating_add(1);
         Duration::from_millis(ms)
     }
-    /// `learned` is what recent connections needed. Failures double from there.
-    pub fn connect_timeout(&mut self, learned: Duration) -> Duration {
-        self.dial = self.dial.max(learned).clamp(DIAL_LOW, DIAL_HIGH);
-        self.dial
+    pub fn connect_timeout(&self) -> Duration {
+        // A slow network needs 1.2 to 1.6 s for the first answer. Starting at
+        // one second would throw that connection away every time.
+        Duration::from_secs(2 << self.dials.min(2))
     }
     pub fn connect_timed_out(&mut self) {
-        self.dial = (self.dial * 2).min(DIAL_HIGH);
+        self.dials = self.dials.saturating_add(1);
     }
     pub fn connected(&mut self) {
-        self.dial = Duration::ZERO;
+        self.dials = 0;
     }
     pub fn valid_packet(&mut self) {
         self.losses = 0;
@@ -147,33 +135,16 @@ mod tests {
         for millis in [1, 2, 3, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 64000] {
             assert_eq!(r.after_loss().as_millis(), millis);
         }
-        for s in [1, 2, 4, 8, 8] {
-            assert_eq!(r.connect_timeout(Duration::ZERO).as_secs(), s);
-            assert_eq!(r.connect_timeout(Duration::ZERO).as_secs(), s);
+        for s in [2, 4, 8, 8, 8] {
+            assert_eq!(r.connect_timeout().as_secs(), s);
+            assert_eq!(r.connect_timeout().as_secs(), s);
             r.connect_timed_out();
         }
         r.connected();
-        assert_eq!(r.connect_timeout(Duration::ZERO).as_secs(), 1);
+        assert_eq!(r.connect_timeout().as_secs(), 2);
         assert_eq!(r.after_loss(), HIGH);
         r.valid_packet();
         assert_eq!(r.after_loss().as_millis(), 1);
-    }
-    #[test]
-    fn dials_start_from_the_learned_budget_and_double_from_there() {
-        let budget = |ms| dial_budget(Duration::from_millis(ms)).as_secs();
-        assert_eq!([0, 800, 801, 1600].map(budget), [1, 1, 2, 2]);
-        assert_eq!([3200, 3300, 60_000].map(budget), [4, 8, 8]);
-        let learned = Duration::from_secs(4);
-        let mut r = Retry::default();
-        assert_eq!(r.connect_timeout(learned), learned);
-        r.connect_timed_out();
-        assert_eq!(r.connect_timeout(learned), learned * 2);
-        r.connect_timed_out();
-        assert_eq!(r.connect_timeout(learned), DIAL_HIGH);
-        r.connected();
-        assert_eq!(r.connect_timeout(learned), learned);
-        // Another connection can teach a waiting one, but never shorten it.
-        assert_eq!(r.connect_timeout(DIAL_LOW), learned);
     }
     #[test]
     fn partial_input_disarms_silence_but_writes_do_not_buy_time() {
