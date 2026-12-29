@@ -90,6 +90,7 @@ def finish(value, *, started=True, target=None):
 
 transfers = {}
 held_status = []
+unanswered = set()
 count = 0
 last = 0
 for line in sys.stdin.buffer:
@@ -116,11 +117,15 @@ for line in sys.stdin.buffer:
         if op == "cancel":
             target = args["target"]
             reply(number, {"accepted": target in transfers})
-            if transfers.pop(target, None) is not None:
+            if transfers.pop(target, None) is not None or target in unanswered:
+                unanswered.discard(target)
                 reply(target, "cancelled", "error")
             continue
+        if op in ("read", "send"):
+            unanswered.add(number)
+            continue
         if op == "shutdown":
-            for target in transfers:
+            for target in [*transfers, *unanswered]:
                 reply(target, "cancelled", "error")
     if op == "shutdown":
         if active:

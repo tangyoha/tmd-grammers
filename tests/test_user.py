@@ -422,6 +422,29 @@ class UserPipeTests(CheckedLoop):
         self.assertEqual([r["id"] for r in results], ["41"] * 4)
         self.assertEqual(self.log.read_text().count("start"), 2)
 
+    async def test_full_lookups_and_transfers_leave_room_for_a_send_and_controls(self):
+        client = self.client("multi")
+        await client.start()
+        # This worker never answers a lookup. More of them than may run at once.
+        work = [asyncio.create_task(client.resolve_chat(-1001234567890 - i)) for i in range(20)]
+        started = [asyncio.Event() for _ in range(4)]
+        for event in started:
+            path = self.root / str(len(work))
+            work.append(asyncio.create_task(
+                client.download(*self.job[:-1], path, progress=lambda *_, e=event: e.set())
+            ))
+        try:
+            await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started)), 5)
+            # Seven lookups and four transfers.
+            self.assertEqual(len(client._connection.pending), 11)
+            # One send and four controls, all still waiting for their answer.
+            for _ in range(5):
+                await client._connection.submit({"op": "send"})
+        finally:
+            for task in work:
+                task.cancel()
+            await asyncio.gather(*work, return_exceptions=True)
+
     async def test_restart_with_different_user_is_rejected(self):
         client = self.client("changed")
         results = await asyncio.gather(

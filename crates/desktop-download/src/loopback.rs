@@ -33,17 +33,10 @@ pub fn plan(addr: SocketAddr) -> Plan {
             zone: Zone::Media(4),
             endpoints: vec![addr],
         },
-        trust: Trust::Account {
-            permanent: Arc::new(AuthKey::from_bytes([3; 256])),
-            regular: Route {
-                zone: Zone::Regular(4),
-                endpoints: vec![addr],
-            },
-        },
+        trust: Trust::Account(Arc::new(AuthKey::from_bytes([3; 256]))),
     }
 }
 pub fn seed(keys: &Keyring, plan: &Plan) {
-    keys.seed_local(Zone::Regular(4), plan.tag());
     keys.seed_local(Zone::Media(4), plan.tag());
 }
 fn val(data: &[u8]) -> i64 {
@@ -69,12 +62,8 @@ impl Peer {
     pub async fn accept(listener: &TcpListener, valid: bool) -> Self {
         Self::accept_probe(listener, valid, -4, || {}).await
     }
-    async fn accept_probe(
-        listener: &TcpListener,
-        valid: bool,
-        dc: i16,
-        before: impl FnOnce(),
-    ) -> Self {
+    /// Take a connection and its probe, without answering it.
+    async fn open(listener: &TcpListener, dc: i16) -> (Self, Vec<u8>) {
         let (mut io, addr) = listener.accept().await.unwrap();
         assert!(addr.ip().is_loopback());
         io.set_nodelay(true).unwrap();
@@ -91,6 +80,15 @@ impl Peer {
             session: 0,
         };
         let request = p.read().await.unwrap();
+        (p, request)
+    }
+    async fn accept_probe(
+        listener: &TcpListener,
+        valid: bool,
+        dc: i16,
+        before: impl FnOnce(),
+    ) -> Self {
+        let (mut p, request) = Self::open(listener, dc).await;
         let mut nonce: [u8; 16] = request[24..40].try_into().unwrap();
         if !valid {
             nonce[3] ^= 1;
@@ -98,8 +96,9 @@ impl Peer {
         let pq = tl::enums::ResPq::Pq(tl::types::ResPq {
             nonce,
             server_nonce: [0; 16],
-            pq: vec![1; 8],
-            server_public_key_fingerprints: vec![1],
+            // A usable answer, since a key exchange continues from it.
+            pq: 0x17ED48941A08F981u64.to_be_bytes().to_vec(),
+            server_public_key_fingerprints: vec![-3414540481677951611],
         })
         .to_bytes();
         let mut bytes = vec![0; 8];
@@ -281,7 +280,7 @@ async fn cold_worker_waits_inside_acquire_and_only_surfaces_exhausted_io() {
         let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
         // The probe was written while the account was ready. A different
         // connection reports a wait just before the real key exchange.
-        let mut paused = Peer::accept_probe(&listener, true, 4, || {
+        let mut paused = Peer::accept_probe(&listener, true, -4, || {
             net.observed(Error::Wait(1));
         })
         .await;
@@ -293,12 +292,15 @@ async fn cold_worker_waits_inside_acquire_and_only_surfaces_exhausted_io() {
                 .is_err()
         );
         // Every probe succeeds. Break each actual handshake *after* receiving
-        // its first plaintext request. No cached or synthetic temp keys.
+        // its first plaintext request, which continues from the probe's answer
+        // instead of asking for it again. No cached or synthetic temp keys.
         for _ in 0..5 {
-            let mut p = Peer::accept_probe(&listener, true, 4, || {}).await;
+            let mut p = Peer::accept(&listener, true).await;
             assert!(net.ready().unwrap());
             let handshake = p.read().await.unwrap();
             assert_eq!(&handshake[..8], &[0; 8]);
+            let step2 = <tl::functions::ReqDhParams as tl::Identifiable>::CONSTRUCTOR_ID;
+            assert_eq!(&handshake[20..24], &step2.to_le_bytes());
             p.io.shutdown().await.unwrap();
         }
         assert!(matches!(reply.get().await, Err(Error::Eof | Error::Io)));
@@ -326,7 +328,7 @@ async fn cold_worker_retries_one_dial_timeout_but_fails_closed_on_wrong_nonce() 
         );
         let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
         let (_silent, _) = listener.accept().await.unwrap();
-        let _bad = Peer::accept_probe(&listener, false, 4, || {}).await;
+        let _bad = Peer::accept_probe(&listener, false, -4, || {}).await;
         assert!(matches!(reply.get().await, Err(Error::BadFrame)));
         let s = net.stats.snapshot();
         assert_eq!((s.probes, s.connect_timeouts, s.file_requests), (2, 1, 0));
@@ -459,6 +461,29 @@ async fn wire_limit_persists_before_the_request_returns() {
     server.await.unwrap();
     assert!(!net.ready().unwrap());
     assert_eq!(net.stats.snapshot().flood_waits, 1);
+}
+
+#[tokio::test]
+async fn a_rejected_plain_probe_keeps_the_shared_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plan = plan(listener.local_addr().unwrap());
+    let keys = Arc::new(Keyring::default());
+    seed(&keys, &plan);
+    let net = test_net();
+    let link = Link::open(plan, net.clone(), keys, || panic!());
+    let reply = link.submit(ReadPart::source(location(), 0)).unwrap();
+    timeout(Duration::from_secs(4), async {
+        let (mut rejected, _) = Peer::open(&listener, -4).await;
+        rejected.send(&(-404i32).to_le_bytes()).await;
+        // A new key would start with a key exchange, not with this request.
+        let mut peer = Peer::accept(&listener, true).await;
+        let request = peer.batch(1).await;
+        peer.respond(request[0].id, vec![7; PART]).await;
+        assert!(matches!(reply.get().await, Ok(Answer::Bytes(_))));
+    })
+    .await
+    .unwrap();
+    assert_eq!(net.stats.snapshot().expired_keys, 0);
 }
 
 #[tokio::test]

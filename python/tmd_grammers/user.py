@@ -269,7 +269,9 @@ class UserClient:
             self._hello["proxy"] = self.proxy
         self._start_timeout = start_timeout
         self._life = asyncio.Lock()
-        self._queries = asyncio.Semaphore(4)
+        # Same number as QUERIES in the engine. With four transfers, one send
+        # and four controls it fills the sixteen requests a connection holds.
+        self._queries = asyncio.Semaphore(7)
         self._topic_windows = OrderedDict()
         self._slots = 4 if schedule == "priority" else 1
         self._outputs = set()

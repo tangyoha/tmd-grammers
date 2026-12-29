@@ -1,5 +1,5 @@
 //! IPC v2. One authenticated account, one reader, an independent writer,
-//! four metadata queries, and bounded DC-priority file transfers.
+//! bounded metadata queries, and bounded DC-priority file transfers.
 mod delivery;
 mod download;
 mod engine;
@@ -227,6 +227,12 @@ impl Service<'_> {
     }
 }
 
+/// The SDK uses the same number. A lookup may wait for the chat list, and must
+/// not keep other links out. Pacing, not this number, limits the request rate.
+/// The SDK holds sixteen requests at most: these, four transfers, one send and
+/// four controls.
+const QUERIES: usize = 7;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Kind {
     Read,
@@ -250,7 +256,7 @@ impl Activity {
 
     fn admit(&mut self, id: u64, cmd: &Command) -> Option<oneshot::Receiver<()>> {
         let (kind, limit) = match cmd {
-            Command::Read(_) => (Kind::Read, 4),
+            Command::Read(_) => (Kind::Read, QUERIES),
             Command::Download(_) => (Kind::Download, self.slots()),
             Command::Send(_) => (Kind::Write, 1),
             _ => return None,
@@ -390,7 +396,7 @@ mod tests {
         };
         let q = Command::Read(Query::Identity);
         let mut reads = vec![];
-        for id in 1..5 {
+        for id in 101..101 + QUERIES as u64 {
             reads.push(active.admit(id, &q).unwrap())
         }
         assert!(active.admit(5, &q).is_none());

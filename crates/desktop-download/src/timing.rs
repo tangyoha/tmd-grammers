@@ -22,7 +22,9 @@ impl Retry {
         Duration::from_millis(ms)
     }
     pub fn connect_timeout(&self) -> Duration {
-        Duration::from_secs(1 << self.dials.min(3))
+        // A slow network needs 1.2 to 1.6 s for the first answer. Starting at
+        // one second would throw that connection away every time.
+        Duration::from_secs(2 << self.dials.min(2))
     }
     pub fn connect_timed_out(&mut self) {
         self.dials = self.dials.saturating_add(1);
@@ -133,13 +135,13 @@ mod tests {
         for millis in [1, 2, 3, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 64000] {
             assert_eq!(r.after_loss().as_millis(), millis);
         }
-        for s in [1, 2, 4, 8, 8] {
+        for s in [2, 4, 8, 8, 8] {
             assert_eq!(r.connect_timeout().as_secs(), s);
             assert_eq!(r.connect_timeout().as_secs(), s);
             r.connect_timed_out();
         }
         r.connected();
-        assert_eq!(r.connect_timeout().as_secs(), 1);
+        assert_eq!(r.connect_timeout().as_secs(), 2);
         assert_eq!(r.after_loss(), HIGH);
         r.valid_packet();
         assert_eq!(r.after_loss().as_millis(), 1);

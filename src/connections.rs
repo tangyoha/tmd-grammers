@@ -175,7 +175,7 @@ impl FilePool {
         &self.salts
     }
 
-    /// Set a shared, non-bursting limit before accepting resident jobs.
+    /// Set a shared limit before accepting resident jobs.
     pub fn set_continuous_rate(&mut self, requests_per_second: u32) -> Result<()> {
         self.shared
             .state
@@ -355,6 +355,22 @@ impl FilePool {
         self.control_rpc_at(None, call).await
     }
 
+    /// The same gate for lookups and upload parts. A few of them may leave
+    /// together, so opening one link does not wait between its own queries.
+    pub(crate) async fn query_rpc<T, F>(
+        &self,
+        call: impl FnOnce() -> F,
+    ) -> std::result::Result<T, ControlError>
+    where
+        F: Future<Output = std::result::Result<T, InvocationError>>,
+    {
+        let response = self
+            .invoke_control(None, Pacer::query_deadline, || Ok(call()))
+            .await;
+        self.check_session().map_err(ControlError::Stopped)?;
+        response
+    }
+
     /// A control call targets the primary login unless the caller explicitly
     /// selects a remote DC. Only a remote auth key can be repaired by import.
     pub(crate) async fn control_rpc_at<T, F>(
@@ -365,7 +381,9 @@ impl FilePool {
     where
         F: Future<Output = std::result::Result<T, InvocationError>>,
     {
-        let response = self.invoke_control(target, || Ok(call())).await;
+        let response = self
+            .invoke_control(target, Pacer::control_deadline, || Ok(call()))
+            .await;
         self.check_session().map_err(ControlError::Stopped)?;
         response
     }
@@ -379,12 +397,14 @@ impl FilePool {
     where
         F: Future<Output = std::result::Result<T, InvocationError>>,
     {
-        self.invoke_control(None, call).await
+        self.invoke_control(None, Pacer::control_deadline, call)
+            .await
     }
 
     async fn invoke_control<T, F>(
         &self,
         target: Option<i32>,
+        deadline: fn(&mut Pacer, Instant) -> Option<Instant>,
         call: impl FnOnce() -> Result<F>,
     ) -> std::result::Result<T, ControlError>
     where
@@ -392,13 +412,7 @@ impl FilePool {
     {
         loop {
             self.wait_ready().await.map_err(ControlError::Stopped)?;
-            let at = self
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .pacer
-                .control_deadline(Instant::now());
+            let at = deadline(&mut self.shared.state.lock().unwrap().pacer, Instant::now());
             let Some(at) = at else { break };
             tokio::time::sleep_until(at).await;
         }

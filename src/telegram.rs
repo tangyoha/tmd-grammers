@@ -54,7 +54,7 @@ where
     let mut backoff = [250, 500].into_iter();
     let mut waits = 0;
     loop {
-        let error = match pool.control_rpc(&mut call).await {
+        let error = match pool.query_rpc(&mut call).await {
             Ok(value) => return Ok(value),
             Err(ControlError::Stopped(error)) => return Err(error),
             Err(ControlError::Rpc(error)) => error,

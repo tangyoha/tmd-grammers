@@ -147,6 +147,24 @@ async fn a_rejected_key_cannot_reappear_after_a_failed_refresh() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_few_queries_leave_together_and_never_hold_back_a_send() {
+    let (client, session) = offline_client();
+    let mut pool = FilePool::new(client, session, 1, None, 1).unwrap();
+    pool.set_continuous_rate(64).unwrap();
+    let start = Instant::now();
+    for _ in 0..20 {
+        assert!(pool.query_rpc(|| async { Ok(()) }).await.is_ok());
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(6));
+
+    let start = Instant::now();
+    for _ in 0..3 {
+        assert!(pool.control_rpc(|| async { Ok(()) }).await.is_ok());
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn publication_keeps_its_direct_reply_even_when_the_session_stops() {
     let (client, session) = offline_client();
     let pool = FilePool::new(client, session, 1, None, 1).unwrap();

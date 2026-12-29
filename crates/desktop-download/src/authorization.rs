@@ -34,10 +34,7 @@ const LIFE: i32 = 86_400;
 pub(crate) type PublicKeys = Vec<(i64, rsa::Key)>;
 #[derive(Clone)]
 pub(crate) enum Trust {
-    Account {
-        permanent: Arc<AuthKey>,
-        regular: Route,
-    },
+    Account(Arc<AuthKey>),
     Cdn(Arc<PublicKeys>),
 }
 #[derive(Clone)]
@@ -48,7 +45,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn tag(&self) -> [u8; 8] {
         match &self.trust {
-            Trust::Account { permanent, .. } => permanent.key_id(),
+            Trust::Account(permanent) => permanent.key_id(),
             Trust::Cdn(_) => [0; 8],
         }
     }
@@ -106,26 +103,11 @@ impl Keyring {
     }
     pub async fn acquire(&self, plan: &Plan, net: &Net) -> Result<Authorized> {
         match (&plan.trust, plan.route.zone) {
-            (Trust::Account { regular, .. }, Zone::Media(n))
-                if regular.zone == Zone::Regular(n) =>
-            {
-                self.one(
-                    &Plan {
-                        route: regular.clone(),
-                        trust: plan.trust.clone(),
-                    },
-                    net,
-                )
-                .await?;
-            }
-            (Trust::Account { regular, .. }, Zone::Regular(n))
-                if regular.zone == Zone::Regular(n) => {}
+            // Both kinds of key bind directly to the permanent key of this DC.
+            (Trust::Account(_), Zone::Media(_) | Zone::Regular(_)) => {}
             (Trust::Cdn(keys), Zone::Cdn(_)) if !keys.is_empty() => (),
             _ => return Err(Error::Route),
         }
-        self.one(plan, net).await
-    }
-    async fn one(&self, plan: &Plan, net: &Net) -> Result<Authorized> {
         let cell = self
             .0
             .lock()
@@ -185,8 +167,7 @@ impl Keyring {
 }
 
 async fn exchange(w: &mut Wire, plan: &Plan, net: &Net) -> Result<auth::Finished> {
-    let (q, a) = auth::step1().map_err(|_| Error::Auth)?;
-    let pq = w.plain(&q, net).await?;
+    let (a, pq) = w.opening.take().ok_or(Error::Auth)?;
     let dc = i32::from(plan.route.zone.signed());
     let keys = match &plan.trust {
         Trust::Cdn(keys) => Some(keys.clone()),
@@ -224,7 +205,10 @@ async fn exchange(w: &mut Wire, plan: &Plan, net: &Net) -> Result<auth::Finished
 
 async fn create(plan: &Plan, net: &Net, dial: &mut Retry) -> Result<Authorized> {
     net.wait().await?;
-    let mut w = plan.route.connect(net, dial.connect_timeout()).await?;
+    let mut w = plan
+        .route
+        .connect_for_key(net, dial.connect_timeout())
+        .await?;
     dial.connected();
     let when = Instant::now();
     let done = timeout(Duration::from_secs(12), exchange(&mut w, plan, net))
@@ -233,7 +217,7 @@ async fn create(plan: &Plan, net: &Net, dial: &mut Retry) -> Result<Authorized> 
     let mut session = Session::new(done.first_salt, done.time_offset).map_err(|_| Error::Auth)?;
     let key = AuthKey::from_bytes(done.auth_key);
     let mut acks = Vec::new();
-    if let Trust::Account { permanent, .. } = &plan.trust {
+    if let Trust::Account(permanent) = &plan.trust {
         let expires = i32::try_from(seconds() + i64::from(done.time_offset) + i64::from(LIFE) + 30)
             .map_err(|_| Error::Auth)?;
         (w, acks) =
@@ -275,7 +259,7 @@ async fn bind_until_ready(
         match bind(&mut w, session, key, permanent, expires, net).await {
             Ok(acks) => return Ok((w, acks)),
             // bind() already charged the shared gate. Discard the unpublished
-            // key and let Keyring::one re-enter create() through net.wait().
+            // key and let Keyring::acquire re-enter create() through net.wait().
             // A terminal limit is never converted to a retryable pause.
             Err(Error::Wait(_)) => return Err(Error::Paused),
             Err(Error::Eof | Error::Io | Error::ReceiveTimeout | Error::Rebind) if attempt < 3 => {
@@ -286,7 +270,7 @@ async fn bind_until_ready(
                 net.wait().await?;
                 net.stats.socket_reconnects.fetch_add(1, Relaxed);
                 w = route
-                    .connect(net, Duration::from_secs(1 << attempt))
+                    .connect(net, Duration::from_secs(2 << attempt))
                     .await?;
             }
             Err(e) => return Err(e),
@@ -486,11 +470,7 @@ mod tests {
         let plan = plan("127.0.0.1:1".parse().unwrap());
         let keys = Keyring::default();
         let cell = Cell::default();
-        keys.0
-            .lock()
-            .unwrap()
-            .insert(Zone::Regular(4), cell.clone());
-        keys.seed_local(Zone::Media(4), plan.tag());
+        keys.0.lock().unwrap().insert(plan.route.zone, cell.clone());
         let mut first = cell.lock().await;
         assert!(
             timeout(Duration::from_millis(5), keys.acquire(&plan, &net))
@@ -523,13 +503,7 @@ mod tests {
                 zone: Zone::Cdn(203),
                 endpoints: vec![],
             },
-            trust: Trust::Account {
-                permanent: Arc::new(AuthKey::from_bytes([1; 256])),
-                regular: Route {
-                    zone: Zone::Regular(203),
-                    endpoints: vec![],
-                },
-            },
+            trust: Trust::Account(Arc::new(AuthKey::from_bytes([1; 256]))),
         };
         assert!(matches!(
             Keyring::default().acquire(&plan, &net).await,

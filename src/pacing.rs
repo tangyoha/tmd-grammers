@@ -3,10 +3,17 @@
 use std::time::Duration;
 use tokio::time::Instant;
 
+const CONTROL_GAP: Duration = Duration::from_millis(500);
+const AFTER_WAIT: Duration = Duration::from_secs(300);
+/// Opening one link takes a few queries. This many may leave together, then
+/// they are spaced like every other control RPC.
+const QUERY_BURST: u32 = 8;
+
 #[derive(Default)]
 pub(crate) struct Pacer {
     rate: Option<u32>,
     next_control: Option<Instant>,
+    next_query: Option<Instant>,
     resume: Option<Instant>,
     penalty: u32,
     next_frame: Option<Instant>,
@@ -35,16 +42,17 @@ impl Pacer {
         // Multiple in-flight offsets often receive the same wait. Count the
         // entire overlapping interval as one event when reducing the rate.
         if self.resume.is_none_or(|previous| now >= previous) {
-            self.penalty = if self
-                .resume
-                .is_some_and(|r| now < r + Duration::from_secs(300))
-            {
+            self.penalty = if self.waited_recently(now) {
                 (self.penalty + 1).min(3)
             } else {
                 1
             };
         }
         self.resume = Some(self.resume.map_or(until, |r| r.max(until)));
+    }
+
+    fn waited_recently(&self, now: Instant) -> bool {
+        self.resume.is_some_and(|r| now < r + AFTER_WAIT)
     }
 
     fn rate_at(&self, now: Instant) -> Option<u32> {
@@ -86,7 +94,27 @@ impl Pacer {
             return Some(t);
         }
         if self.rate_at(now).is_some() {
-            self.next_control = Some(now + Duration::from_millis(500));
+            self.next_control = Some(now + CONTROL_GAP);
+        }
+        None
+    }
+
+    /// Lookups and upload parts keep their own clock, so a long scan never
+    /// holds back a send. After Telegram asked for a wait, both share the
+    /// stricter clock again.
+    pub(crate) fn query_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.waited_recently(now) {
+            return self.control_deadline(now);
+        }
+        let spare = CONTROL_GAP * (QUERY_BURST - 1);
+        let booked = self
+            .next_query
+            .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        if booked > spare {
+            return Some(now + (booked - spare));
+        }
+        if self.rate_at(now).is_some() {
+            self.next_query = Some(now + booked + CONTROL_GAP);
         }
         None
     }
@@ -114,10 +142,9 @@ mod tests {
             Some(now + Duration::from_millis(250))
         );
         assert_eq!(p.control_deadline(now), None);
-        assert_eq!(
-            p.control_deadline(now),
-            Some(now + Duration::from_millis(500))
-        );
+        assert_eq!(p.control_deadline(now), Some(now + CONTROL_GAP));
+        // Not even a query may skip the gap right after a wait.
+        assert_eq!(p.query_deadline(now), Some(now + CONTROL_GAP));
     }
 
     #[test]
