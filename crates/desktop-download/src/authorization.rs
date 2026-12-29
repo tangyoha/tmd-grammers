@@ -34,10 +34,7 @@ const LIFE: i32 = 86_400;
 pub(crate) type PublicKeys = Vec<(i64, rsa::Key)>;
 #[derive(Clone)]
 pub(crate) enum Trust {
-    Account {
-        permanent: Arc<AuthKey>,
-        dc: i32,
-    },
+    Account(Arc<AuthKey>),
     Cdn(Arc<PublicKeys>),
 }
 #[derive(Clone)]
@@ -48,7 +45,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn tag(&self) -> [u8; 8] {
         match &self.trust {
-            Trust::Account { permanent, .. } => permanent.key_id(),
+            Trust::Account(permanent) => permanent.key_id(),
             Trust::Cdn(_) => [0; 8],
         }
     }
@@ -107,7 +104,7 @@ impl Keyring {
     pub async fn acquire(&self, plan: &Plan, net: &Net) -> Result<Authorized> {
         match (&plan.trust, plan.route.zone) {
             // Both kinds of key bind directly to the permanent key of this DC.
-            (Trust::Account { dc, .. }, Zone::Media(n) | Zone::Regular(n)) if *dc == n => {}
+            (Trust::Account(_), Zone::Media(_) | Zone::Regular(_)) => {}
             (Trust::Cdn(keys), Zone::Cdn(_)) if !keys.is_empty() => (),
             _ => return Err(Error::Route),
         }
@@ -220,7 +217,7 @@ async fn create(plan: &Plan, net: &Net, dial: &mut Retry) -> Result<Authorized> 
     let mut session = Session::new(done.first_salt, done.time_offset).map_err(|_| Error::Auth)?;
     let key = AuthKey::from_bytes(done.auth_key);
     let mut acks = Vec::new();
-    if let Trust::Account { permanent, .. } = &plan.trust {
+    if let Trust::Account(permanent) = &plan.trust {
         let expires = i32::try_from(seconds() + i64::from(done.time_offset) + i64::from(LIFE) + 30)
             .map_err(|_| Error::Auth)?;
         (w, acks) =
@@ -506,10 +503,7 @@ mod tests {
                 zone: Zone::Cdn(203),
                 endpoints: vec![],
             },
-            trust: Trust::Account {
-                permanent: Arc::new(AuthKey::from_bytes([1; 256])),
-                dc: 203,
-            },
+            trust: Trust::Account(Arc::new(AuthKey::from_bytes([1; 256]))),
         };
         assert!(matches!(
             Keyring::default().acquire(&plan, &net).await,

@@ -228,11 +228,9 @@ impl<'a> Account<'a> {
             }
         }
         // Ask Telegram once by number alone. Basic groups need no hash, and it
-        // may know this account's other chats too. An empty reply has no code
-        // of its own: upstream reports it as a dropped request.
+        // may know this account's other chats too.
         match self.by_ref(id.to_ambient_ref()).await {
-            Err("channel_invalid" | "peer_not_resolved" | "rpc_bad_request" | "sender_dropped")
-                if id.kind() != PeerKind::Chat => {}
+            Err(_) if id.kind() != PeerKind::Chat => {}
             result => return result,
         }
         // Only the chat list has the hash now. Read it once under a shared

@@ -33,14 +33,10 @@ pub fn plan(addr: SocketAddr) -> Plan {
             zone: Zone::Media(4),
             endpoints: vec![addr],
         },
-        trust: Trust::Account {
-            permanent: Arc::new(AuthKey::from_bytes([3; 256])),
-            dc: 4,
-        },
+        trust: Trust::Account(Arc::new(AuthKey::from_bytes([3; 256]))),
     }
 }
 pub fn seed(keys: &Keyring, plan: &Plan) {
-    keys.seed_local(Zone::Regular(4), plan.tag());
     keys.seed_local(Zone::Media(4), plan.tag());
 }
 fn val(data: &[u8]) -> i64 {

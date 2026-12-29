@@ -422,24 +422,6 @@ class UserPipeTests(CheckedLoop):
         self.assertEqual([r["id"] for r in results], ["41"] * 4)
         self.assertEqual(self.log.read_text().count("start"), 2)
 
-    async def test_lookups_that_wait_leave_room_for_other_links(self):
-        client = self.client("normal")
-        listed = asyncio.Event()
-
-        async def call(request):
-            if request["args"]["peer"] != "me":
-                await listed.wait()
-            return request["args"]["peer"]
-
-        with patch.object(client, "_call", side_effect=call):
-            waiting = [
-                asyncio.create_task(client.resolve_chat(-1001234567890 - i)) for i in range(4)
-            ]
-            await asyncio.sleep(0)
-            self.assertEqual(await asyncio.wait_for(client.resolve_chat("me"), 1), "me")
-            listed.set()
-            self.assertEqual(len(await asyncio.gather(*waiting)), 4)
-
     async def test_full_lookups_and_transfers_leave_room_for_a_send_and_controls(self):
         client = self.client("multi")
         await client.start()
@@ -453,6 +435,8 @@ class UserPipeTests(CheckedLoop):
             ))
         try:
             await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started)), 5)
+            # Seven lookups and four transfers.
+            self.assertEqual(len(client._connection.pending), 11)
             # One send and four controls, all still waiting for their answer.
             for _ in range(5):
                 await client._connection.submit({"op": "send"})

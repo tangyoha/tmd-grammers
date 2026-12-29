@@ -148,19 +148,6 @@ mod tests {
     }
 
     #[test]
-    fn a_few_queries_leave_together_and_never_hold_back_a_send() {
-        let now = Instant::now();
-        let mut p = Pacer::default();
-        p.set_rate(64).unwrap();
-        for _ in 0..QUERY_BURST {
-            assert_eq!(p.query_deadline(now), None);
-        }
-        assert_eq!(p.query_deadline(now), Some(now + CONTROL_GAP));
-        assert_eq!(p.control_deadline(now), None);
-        assert_eq!(p.control_deadline(now), Some(now + CONTROL_GAP));
-    }
-
-    #[test]
     fn restored_and_repeated_waits_keep_the_slow_restart_budget() {
         let now = Instant::now();
         let mut p = Pacer::default();

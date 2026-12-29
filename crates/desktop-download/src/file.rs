@@ -143,10 +143,7 @@ impl Engine {
             Error::Limit(_) | Error::Wait(_) | Error::AuthorizationLost => self.hub.net.observed(e),
             _ => e,
         })?;
-        let trust = Trust::Account {
-            permanent: Arc::new(AuthKey::from_bytes(key)),
-            dc,
-        };
+        let trust = Trust::Account(Arc::new(AuthKey::from_bytes(key)));
         Ok((Plan { route, trust }, version, home))
     }
     pub async fn open<'a, H: Host>(

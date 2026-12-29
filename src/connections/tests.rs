@@ -147,12 +147,11 @@ async fn a_rejected_key_cannot_reappear_after_a_failed_refresh() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_long_chat_list_waits_per_page_and_does_not_hold_back_sends() {
+async fn a_few_queries_leave_together_and_never_hold_back_a_send() {
     let (client, session) = offline_client();
     let mut pool = FilePool::new(client, session, 1, None, 1).unwrap();
     pool.set_continuous_rate(64).unwrap();
     let start = Instant::now();
-    // 2000 chats are 20 pages.
     for _ in 0..20 {
         assert!(pool.query_rpc(|| async { Ok(()) }).await.is_ok());
     }

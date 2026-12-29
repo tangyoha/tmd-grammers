@@ -175,7 +175,7 @@ impl FilePool {
         &self.salts
     }
 
-    /// Set a shared, non-bursting limit before accepting resident jobs.
+    /// Set a shared limit before accepting resident jobs.
     pub fn set_continuous_rate(&mut self, requests_per_second: u32) -> Result<()> {
         self.shared
             .state
