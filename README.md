@@ -47,11 +47,11 @@ Use CPython **3.11–3.15** in a virtual environment. Choose the wheel for your 
 3. Activate your virtual environment and run the following commands.
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.0
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.3
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-Once `0.7.0` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
+Once `0.7.3` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
 
 ## Configuration
 
@@ -134,17 +134,38 @@ Stop the downloader before inspecting pending operations. Keep the original data
 python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
+Since 0.7.2 the SDK and worker require the IPC v2 capability `publish_ticket`. Upgrade both with the matching application. Keep the current journal, download receipts and encrypted worker profile together. Restoring one older snapshot can invalidate send history.
+
+After binding a journal, call `await user.recover_tickets(journal)` once before scanning. It settles every send that a crash or a lost connection left open. The caller keeps no send records of its own: `journal.member_states()` tells which messages are `confirmed`, `review`, `ready` or `rejected`.
+
+The worker saves an armed record immediately before calling Telegram and persists the result before replying. If it stops between those writes, or its record is lost, delivery is uncertain. The **first uncertain outcome pauses the affected send for review**. Neither restarting nor passing `retry=True` bypasses review. Partial album receipts also require review. Sends that never started, rate limits and requests that Telegram refused with 400, 403 or 406 did not arrive and may be retried. A duplicate random ID is the exception and requires review.
+
+Only rows with `"review": true` need a decision. `--confirmed` records verified destination message IDs in member order. `--verified-absent` lets the next `retry=True` send the message again under its first random ID. Rows with `"active": true` still have a ticket: start the application once so that the worker can report the outcome. If the row stays active, the worker cannot read its record. Keep both files and skip that message. Never edit the tables by hand.
+
 The worker commits completed files and receipts without overwriting existing targets. It uses open handles on [Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info), `renameat2(RENAME_NOREPLACE)` on Linux and `renameatx_np(RENAME_EXCL)` on macOS. A path outside the download root, a file conflict or an unsupported filesystem stops the operation and preserves recovery state.
 
 On Linux, if exclusive rename is unsupported, download destinations and receipts may use exclusive hard-link creation in the same directory. A conflict or an unexpected link count stops publication. This fallback does not apply to credentials.
 
-New `.sha256` and `.owner` receipts go in a single `.tdl-meta/` directory under the download root, including for media in nested folders. Keep this directory when backing up downloads. Partial downloads and their checkpoints stay next to the media.
+New downloads write only a `.sha256` receipt in `.tdl-meta/` at the download root. Existing `.owner` files are left untouched. Keep this directory when backing up downloads. Partial downloads and their checkpoints stay next to the media.
 
 The worker reads a legacy receipt beside a file only when its central copy is absent. It leaves old receipts in place and refuses to bypass a damaged central receipt. Older workers cannot read the central directory. Before downgrading, stop the worker and restore the matching receipts beside each file, keeping their original names.
 
-In 0.6.1, cleanup after an upload requires a confirmed delivery and a matching local file identity proof (`.owner`) in addition to the original SHA-256. A missing proof, an identical replacement file, or a changed upload path keeps the file. Legacy downloads can still be verified without the new proof. Only a confirmed upload can reuse a receipt after a path change, and all other payload fields must match. Preserve the journal. If a legacy entry cannot be matched after a rename, first restore the original path.
+Uploads keep local files, including after a complete confirmation. The legacy `cleanup=True` argument reports retained member IDs in `retained`. The worker rejects the old `cleanup` command. It checks the file before uploading and verifies the length and SHA-256 of the actual uploaded bytes before publishing. A mismatch stops publication. Only a confirmed upload can reuse a receipt after a path change, and all other payload fields must match. Preserve the journal. If a legacy entry cannot be matched after a rename, first restore the original path.
 
 ### Forum topics
+
+In 0.7.1, `UserClient.forum_topics` returns one page of forum topic IDs and titles. The SDK splits batches containing extra pinned topics to respect the requested limit of 1–100. Pass `next` unchanged to the same client with the same chat and query. Stop when it is `None`, even after a short page. Restart from the first page if a cursor expires.
+
+```python
+page = await user.forum_topics(chat_id, query="Python", limit=25)
+if page["next"] is not None:
+    page = await user.forum_topics(chat_id, query="Python", limit=25, cursor=page["next"])
+
+selected = await user.forum_topics(chat_id, ids=[1, 42])
+titles = {item["id"]: item["title"] for item in selected["topics"]}
+```
+
+The ID lookup accepts up to 100 positive IDs without a query or cursor. It omits deleted topics. A missing title is an empty string. For stable archive paths, use the chat ID and topic ID together. Titles may change or repeat.
 
 Messages include `topic_created`. A topic creation event uses its own message ID as `topic_id`. Other forum messages carry their actual topic ID, including `1` for General. Non-forum messages get no default topic. Cross-chat replies need a trusted topic root. Service messages only help locate the topic.
 

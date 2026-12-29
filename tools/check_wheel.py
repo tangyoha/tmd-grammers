@@ -23,6 +23,7 @@ PACKAGE_MEMBERS = frozenset(
         "tmd_grammers/protocol.py",
         "tmd_grammers/user.py",
         "tmd_grammers/journal.py",
+        "tmd_grammers/publish.py",
         "tmd_grammers/reconcile.py",
         BINARY_MEMBER,
     )

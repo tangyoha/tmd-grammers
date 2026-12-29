@@ -3,6 +3,7 @@
 pub mod delivery;
 mod dto;
 mod history;
+mod topics;
 use crate::{Result, connections::FilePool, telegram::metadata_rpc};
 pub use dto::{Entity, Media, Message};
 use grammers_client::{
@@ -22,6 +23,7 @@ use tokio::{
     sync::Mutex,
     time::{Instant, sleep},
 };
+pub use topics::{Topic, TopicPage, TopicRequest};
 
 const MAX_DIALOGS: usize = 2000;
 const MAX_PEERS: usize = 4096;

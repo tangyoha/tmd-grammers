@@ -12,7 +12,11 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
+pub(super) use unix::verify_dir;
+#[cfg(unix)]
 pub(super) use unix::{open_file, regular};
+#[cfg(windows)]
+pub(super) use windows::dir;
 #[cfg(windows)]
 pub(super) use windows::{open_file, regular};
 #[derive(Debug)]
@@ -65,14 +69,13 @@ impl Receipts {
 
     /// Fall back only on absence. A malformed or unsafe central entry must
     /// never be bypassed by an older copy next to the media.
-    pub(super) fn open(&self, legacy: PathBuf, delete: bool) -> Result<Option<(File, PathBuf)>> {
-        if self.dir.is_some() {
-            let path = self.target(&legacy)?;
-            if let Some(file) = open_file(&path, delete)? {
-                return Ok(Some((file, path)));
-            }
+    pub(super) fn open(&self, legacy: &Path) -> Result<Option<File>> {
+        if self.dir.is_some()
+            && let Some(file) = regular(&self.target(legacy)?)?
+        {
+            return Ok(Some(file));
         }
-        Ok(open_file(&legacy, delete)?.map(|file| (file, legacy)))
+        regular(legacy)
     }
 }
 

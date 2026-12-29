@@ -19,6 +19,7 @@ pub const CAPS: &[&str] = &[
     "resolve_chat",
     "messages",
     "history",
+    "forum_topics",
     "album",
     "discussion",
     "permissions",
@@ -26,7 +27,7 @@ pub const CAPS: &[&str] = &[
     "cancel",
     "status",
     "send",
-    "cleanup",
+    "publish_ticket",
 ];
 
 #[derive(Deserialize)]
@@ -65,7 +66,10 @@ impl Hello {
         if self.epoch.len() != 32 || !self.epoch.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid_epoch");
         }
-        if self.require.iter().any(|s| !CAPS.contains(&s.as_str())) {
+        if self.require.iter().any(|s| !CAPS.contains(&s.as_str()))
+            || (self.require.iter().any(|s| s == "send")
+                && !self.require.iter().any(|s| s == "publish_ticket"))
+        {
             return Err("missing_capability");
         }
         if id <= 0
@@ -311,13 +315,17 @@ mod tests {
             expected_binding: None,
         };
         h.validate(12, 3).unwrap();
+        h.require.push("send".into());
+        assert_eq!(h.validate(12, 3), Err("missing_capability"));
+        h.require.push("publish_ticket".into());
+        h.validate(12, 3).unwrap();
         assert_eq!(h.validate(13, 3), Err("account_mismatch"));
         assert_eq!(h.validate(12, 4), Err("account_mismatch"));
         h.api_id = None;
         h.expected_binding = Some(binding(12, 3));
         h.validate(12, 3).unwrap();
         assert_eq!(h.validate(12, 4), Err("account_mismatch"));
-        h.require.push("absent".into());
+        h.require.push("cleanup".into());
         assert_eq!(h.validate(12, 3), Err("missing_capability"));
         h.v = 1;
         assert_eq!(h.validate(12, 3), Err("protocol_version"));

@@ -4,6 +4,25 @@
 
 `tmd-grammers` 维护 IPC、用户账号、下载和 SDK。`grammers-tmd` 维护与上游的差异。两仓按同一所有者下的同级路径部署，`third_party/grammers` 是受版本控制的 gitlink。用有权读取该提交的 Git 客户端克隆，随后运行 `git submodule update --init --recursive`。当前 pin 是 `3854d9891edc7ccc5a3770063d28fed93c0f232d`，Telegram Layer 233。CI 不向外部 PR 提供私有仓库令牌。公开 CI 需要可读的底层仓库及其提交。
 
+## Rust 外发票据
+
+IPC v2 握手请求 `send` 时也要请求 `publish_ticket`。每次启动使用新的 32 位小写十六进制 `epoch`。票据 `ticket` 由这个前缀和 32 位小写十六进制序号拼成。序号从 1 起，同一连接内严格递增，可跳号。`operation_id` 是本次投递的 64 位小写十六进制操作号。
+
+| 命令 | 参数与效果 |
+|---|---|
+| `send_prepare` | 接收 `ticket` 和完整的 `job`，持久化 `prepared` 后返回 `true`。同一时刻只有一份待发任务，正文和上传路径只留在当前进程内。 |
+| `send` | 仅接收 `ticket` 和 `operation_id`，消费本代对应任务一次，保留原进度与结果格式。旧版直接携带正文的 `send` 被拒绝。 |
+| `send_status` | 同样接收票据和操作号。可跨代查验，查询当前待发票据时同时撤销内存中的发送资格。 |
+| `send_ack` | 同样接收票据和操作号。调用方完成结算后清除匹配记录，重复清除返回 `true`。 |
+
+发送尚未结束时，准备、查询和清除命令返回 `busy`。在等待 `send_prepare` 时取消协程，SDK 会结算已准备的票据并停止，禁止继续发出 `send`。已派发 `send` 后取消时仍等待原请求的回执。异常断管时，若还有 `send` 在途，SDK 给引擎最多 25 秒排空并退出，包含最终发布调用的 20 秒等待和额外落盘时间。其他异常断管保留 3 秒的回收窗口。
+
+查询结果包含 `ticket`、`operation_id`、`state` 和 `started`。来源、权限、话题复查、上传暂存和限流等待期间保持 `prepared`。最终发布调用前先持久化 `armed`，失败就中止发布。此后 `started` 为真，表示可能已发布。引擎先保存终态再应答。`result` 的 `ids` 按成员顺序排列，`null` 表示该成员未取得可靠回执。`error` 携带固定错误码和实际的 `started` 标志。`absent` 只表示本地没有记录，无法单独证明未投递。已发出 `send` 的票据查到 `absent` 时按结果未知处理，等待人工核对。
+
+SDK 的发送状态沿用 0.7.0 的 `pending`、`unknown`、`confirmed`、`ready`、`rejected`，另用 `publish_tickets` 记录未结算的票据。启动时没有票据的 `pending` 转为 `unknown`，`unknown` 必须人工核对。`ready` 和 `rejected` 视为没有送达，升级后仍可重试，与 0.7.0 一致。票据记下投递行的 `updated`，结算时不一致就按结果未知处理，防止退回 0.7.0 期间重发过的消息再次发送。上传后始终保留本地文件。旧客户端要求 `cleanup` 能力时握手失败，直接提交该命令也会被拒绝。
+
+票据与 `client.lock` 同处用户配置目录。Unix 默认使用 `~/.telegram_media_downloader/default`，可由 `TMD_PROFILE_DIR` 指定。Windows 使用 `%USERPROFILE%\.telegram_media_downloader\default`。每张票据对应一个 `grammers-publish-<票据的 SHA-256>.dpapi` 文件，Unix 使用账户保险库，Windows 使用当前用户的 DPAPI。记录只含用户与绑定、票据、操作号、本轮随机标识、成员数和状态或回执。写入先同步同目录临时文件，再原子发布或替换。临时文件不能作为回执。链接、损坏、归属不符或写入失败时应保留现场核对。不要单独还原配置目录或应用账本的旧快照，合法的旧密文可能覆盖更新的发布证据。
+
 ## 公开仓库的补丁来源
 
 公开子模块从 Codeberg 基线的干净快照开始。最初的 15 个下游提交使用 Downstream-source 记录对应的开发提交，登录文档使用无效占位符。历史验证报告中的开发提交仅供溯源，当前以 gitlink 和公开提交为准。同步上游时，在独立目录比较上次基线和新的上游版本，复查补丁后将变更应用到公开分支的后继提交，保留占位符和两份上游许可。

@@ -52,6 +52,24 @@ def _valid_ids(ids, n):
     ) == len(known)
 
 
+# One source message on one route. A legacy explicit General destination (1) aliases NULL.
+_ON_ROUTE = (
+    "FROM members m JOIN deliveries d ON d.operation=m.operation "
+    "WHERE m.source_id=? AND d.source=? AND d.target=? "
+    "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) AND d.reply IS ?"
+)
+
+
+def _place(payload):
+    """The same route as a key, with an empty topic or reply as 0."""
+    return payload["source"], payload["target"], payload.get("topic") or 0, payload.get("reply") or 0
+
+
+def _on_route(payload, message_id):
+    topic = payload.get("topic")
+    return message_id, payload["source"], payload["target"], topic, topic, payload.get("reply")
+
+
 class Journal:
     """Keep the app's write lease across worker restarts and offline recovery."""
 
@@ -88,6 +106,16 @@ class Journal:
                 CREATE TABLE IF NOT EXISTS receipt_evidence(
                     operation TEXT NOT NULL REFERENCES deliveries(operation),
                     remote_id INTEGER NOT NULL,PRIMARY KEY(operation,remote_id));
+                CREATE TABLE IF NOT EXISTS withdrawn(
+                    source TEXT NOT NULL,target TEXT NOT NULL,
+                    topic INTEGER NOT NULL,reply INTEGER NOT NULL,source_id INTEGER NOT NULL,
+                    random_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY(source,target,topic,reply,source_id));
+                CREATE TABLE IF NOT EXISTS publish_tickets(
+                    ticket TEXT PRIMARY KEY,operation TEXT NOT NULL UNIQUE REFERENCES deliveries(operation),
+                    phase TEXT NOT NULL CHECK(phase IN ('staging','linked')),updated INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS publish_acks(
+                    ticket TEXT PRIMARY KEY,operation TEXT NOT NULL);
             """
             )
         except BaseException:
@@ -155,15 +183,18 @@ class Journal:
             if self.account != value:
                 raise UserError("account_mismatch")
             if binding is not None:
-                self.db.execute(
-                    "INSERT OR IGNORE INTO app_binding VALUES(1,?)", (binding,)
-                )
-            if self.binding != binding:
+                self.db.execute("INSERT OR IGNORE INTO app_binding VALUES(1,?)", (binding,))
+            # Standalone callers may reopen by user ID. An existing pin
+            # remains mandatory when checking the actual worker before I/O.
+            if binding is not None and self.binding != binding:
                 raise UserError("account_mismatch")
             if self._bound:
                 return
+            # Only a ticket can still tell how an unfinished send ended.
             self.db.execute(
-                "UPDATE deliveries SET state='unknown', reason='interrupted' WHERE state='pending'"
+                "UPDATE deliveries SET state='unknown',reason=COALESCE(reason,'interrupted') "
+                "WHERE state NOT IN ('confirmed','ready','rejected','unknown') "
+                "AND operation NOT IN (SELECT operation FROM publish_tickets)"
             )
         self._bound = True
 
@@ -173,14 +204,42 @@ class Journal:
             (operation,),
         ).fetchall()
 
-    def matches_original(self, operation, payload):
-        """Cleanup must never follow a confirmed receipt to a different path."""
-        return self.db.execute(
-            "SELECT 1 FROM deliveries WHERE operation=? AND fingerprint=? AND state='confirmed'",
-            (operation, _digest(payload)),
-        ).fetchone() is not None
+    def _withdraw(self, payload, source_ids):
+        """Only a definitely unsent request can be reshaped or split."""
+        operations = {
+            row[0]
+            for message_id in source_ids
+            for row in self.db.execute(
+                f"SELECT d.operation {_ON_ROUTE} AND d.state IN ('ready','rejected')",
+                _on_route(payload, message_id),
+            )
+        }
+        for key in operations:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO withdrawn VALUES(?,?,?,?,?,?)",
+                ((*_place(payload), mid, rid) for mid, rid, _ in self._members(key)),
+            )
+            self.db.execute("DELETE FROM members WHERE operation=?", (key,))
+            self.db.execute("DELETE FROM deliveries WHERE operation=?", (key,))
 
-    def begin(self, payload):
+    def _random_id(self, payload, message_id):
+        """Reuse the ID of a withdrawn request, once."""
+        where = (
+            "FROM withdrawn WHERE source=? AND target=? AND (topic=? OR (topic=1 AND ?=0)) "
+            "AND reply=? AND source_id=?"
+        )
+        source, target, topic, reply = _place(payload)
+        place = source, target, topic, topic, reply, message_id
+        row = self.db.execute(f"SELECT random_id {where}", place).fetchone()
+        if not row:
+            return str(secrets.randbelow(2**63 - 1) + 1)
+        self.db.execute(f"DELETE {where}", place)
+        return row[0]
+
+    def begin(self, payload, *, retry=False):
+        """Register the intent inside the caller's dispatch transaction."""
+        if not self.db.in_transaction:
+            raise RuntimeError("delivery_transaction_required")
         account = self.account
         if account is None or not self._bound:
             raise UserError("account_not_bound")
@@ -230,92 +289,105 @@ class Journal:
         fingerprint = _digest(payload)
         upload = _upload_fingerprint(payload)
         now = int(time.time())
-        with self.transaction():
-            row = self.db.execute(
-                "SELECT fingerprint,state,reason FROM deliveries WHERE operation=?",
-                (key,),
-            ).fetchone()
-            if row:
-                if row[0] != fingerprint:
-                    if row[1] != "confirmed" or not upload or not self.db.execute(
-                        "SELECT 1 FROM upload_fingerprints WHERE operation=? AND digest=?",
-                        (key, upload),
-                    ).fetchone():
-                        raise UserError("operation_payload_mismatch")
-                elif upload:
-                    # Backfill legacy rows only with proof of the exact old payload.
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO upload_fingerprints VALUES(?,?)", (key, upload)
-                    )
-                stored = self._members(key)
-                if [m["message_id"] for m in members] != [r[0] for r in stored]:
-                    raise UserError("invalid_journal")
-                if row[1] == "confirmed":
-                    ids = [r[2] for r in stored]
-                    if not _valid_ids(ids, len(members)) or None in ids:
-                        raise UserError("invalid_receipt")
-                    return key, None, ids
-                if row[1] == "rejected":
-                    raise UserError("send_rejected")
-                if row[1] != "ready":
-                    raise SendUnknown("send_unknown")
+        if retry:
+            self._withdraw(payload, source_ids)
+            for mid in source_ids:
+                if self.db.execute(
+                    f"SELECT 1 {_ON_ROUTE} AND d.state!='confirmed'", _on_route(payload, mid)
+                ).fetchone():
+                    raise UserError("send_review")
+        row = self.db.execute(
+            "SELECT fingerprint,state FROM deliveries WHERE operation=?",
+            (key,),
+        ).fetchone()
+        if row:
+            stored = self._members(key)
+            if row[0] != fingerprint:
+                if row[1] != "confirmed" or not upload or not self.db.execute(
+                    "SELECT 1 FROM upload_fingerprints WHERE operation=? AND digest=?",
+                    (key, upload),
+                ).fetchone():
+                    raise UserError("operation_payload_mismatch")
+            elif upload:
+                # Backfill legacy rows only with proof of the exact old payload.
                 self.db.execute(
-                    "UPDATE deliveries SET state='pending',reason=NULL,updated=? WHERE operation=?",
-                    (now, key),
+                    "INSERT OR IGNORE INTO upload_fingerprints VALUES(?,?)", (key, upload)
                 )
-            else:
-                for message_id in source_ids:
-                    overlap = self.db.execute(
-                        "SELECT 1 FROM members m JOIN deliveries d ON d.operation=m.operation "
-                        "WHERE m.source_id=? AND d.source=? AND d.target=? "
-                        # A legacy explicit General destination (1) aliases NULL.
-                        "AND (d.topic IS ? OR (d.topic=1 AND ? IS NULL)) "
-                        "AND d.reply IS ? LIMIT 1",
-                        (
-                            message_id,
-                            payload["source"],
-                            payload["target"],
-                            payload.get("topic"),
-                            payload.get("topic"),
-                            payload.get("reply"),
-                        ),
-                    ).fetchone()
-                    if overlap:
-                        raise UserError("operation_payload_mismatch")
+            if source_ids != [r[0] for r in stored]:
+                raise UserError("invalid_journal")
+            if row[1] == "confirmed":
+                ids = [r[2] for r in stored]
+                if not _valid_ids(ids, len(members)) or None in ids:
+                    raise UserError("invalid_receipt")
+                return key, None, ids
+            if row[1] == "rejected":
+                raise UserError("send_rejected")
+            if row[1] != "ready":
+                raise SendUnknown("send_unknown")
+            self.db.execute(
+                "UPDATE deliveries SET state='pending',reason=NULL,updated=? WHERE operation=?",
+                (now, key),
+            )
+        else:
+            for message_id in source_ids:
+                overlap = self.db.execute(
+                    f"SELECT 1 {_ON_ROUTE} LIMIT 1", _on_route(payload, message_id)
+                ).fetchone()
+                if overlap:
+                    raise UserError("operation_payload_mismatch")
+            self.db.execute(
+                "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',NULL,?)",
+                (
+                    key,
+                    fingerprint,
+                    payload["source"],
+                    payload["target"],
+                    payload["mode"],
+                    payload.get("topic"),
+                    payload.get("reply"),
+                    now,
+                ),
+            )
+            if upload:
                 self.db.execute(
-                    "INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,'pending',NULL,?)",
+                    "INSERT INTO upload_fingerprints VALUES(?,?)", (key, upload)
+                )
+            for index, m in enumerate(members):
+                self.db.execute(
+                    "INSERT INTO members VALUES(?,?,?,?,NULL)",
                     (
                         key,
-                        fingerprint,
-                        payload["source"],
-                        payload["target"],
-                        payload["mode"],
-                        payload.get("topic"),
-                        payload.get("reply"),
-                        now,
+                        index,
+                        m["message_id"],
+                        self._random_id(payload, m["message_id"]),
                     ),
                 )
-                if upload:
-                    self.db.execute(
-                        "INSERT INTO upload_fingerprints VALUES(?,?)", (key, upload)
-                    )
-                for index, m in enumerate(members):
-                    self.db.execute(
-                        "INSERT INTO members VALUES(?,?,?,?,NULL)",
-                        (
-                            key,
-                            index,
-                            m["message_id"],
-                            str(secrets.randbelow(2**63 - 1) + 1),
-                        ),
-                    )
-                stored = self._members(key)
-            body = dict(
-                payload,
-                operation_id=key,
-                members=[dict(m, random_id=row[1]) for m, row in zip(members, stored)],
-            )
+            stored = self._members(key)
+        body = dict(
+            payload,
+            operation_id=key,
+            members=[dict(m, random_id=row[1]) for m, row in zip(members, stored)],
+        )
         return key, body, None
+
+    def member_states(self, source, target, ids, *, topic=None, reply=None):
+        """Map each source ID ever submitted on this route to its own state. Read only.
+
+        A member with a receipt is confirmed, whatever happened to its album.
+        """
+        route = {"source": str(source), "target": str(target), "topic": topic, "reply": reply}
+        found = {}
+        for mid in ids:
+            rows = self.db.execute(
+                f"SELECT d.state,d.reason,m.remote_id {_ON_ROUTE}", _on_route(route, mid)
+            ).fetchall()
+            if any(remote is not None for *_, remote in rows):
+                found[mid] = "confirmed"
+            elif rows:
+                state, reason, _ = rows[0]
+                # A ticket whose outcome cannot be read right now also needs a check.
+                found[mid] = "review" if state == "unknown" or reason == "send_review" else state
+        return found
 
     def _record(self, key, state, ids, reason):
         rows = self._members(key)
@@ -333,53 +405,15 @@ class Journal:
             (state, reason, int(time.time()), key),
         )
 
-    def finish(self, key, ids=None, rejected=False, retryable=False):
-        with self.transaction():
-            if self.db.execute(
-                "SELECT state FROM deliveries WHERE operation=?", (key,)
-            ).fetchone() != ("pending",):
-                raise UserError("invalid_delivery_state")
-            count = len(self._members(key))
-            malformed = ids is not None and not _valid_ids(ids, count)
-            if malformed:
-                raw = ids if isinstance(ids, list) else []
-                # Preserve evidence, but an invalid vector cannot prove which
-                # source index a destination id belongs to.
-                for i in raw[:10]:
-                    if type(i) is int and 0 < i < 2**31:
-                        self.db.execute(
-                            "INSERT OR IGNORE INTO receipt_evidence VALUES(?,?)",
-                            (key, i),
-                        )
-                ids = [None] * count
-            elif ids is None:
-                ids = [None] * count
-            state = (
-                "confirmed"
-                if None not in ids
-                else "rejected"
-                if rejected and not any(ids)
-                else "unknown"
-            )
-            if malformed:
-                state = "unknown"
-            elif retryable and not any(ids):
-                state = "ready"
-            self._record(
-                key,
-                state,
-                ids,
-                "malformed" if malformed else None if state == "confirmed" else state,
-            )
-        return state
-
     def unresolved(self):
         rows = self.db.execute(
             "SELECT operation,state,source,target,topic,reply,updated FROM deliveries "
             "WHERE state!='confirmed' ORDER BY updated"
         ).fetchall()
+        flags = {"pending": {"active": True}, "unknown": {"review": True}}
         for key, state, source, target, topic, reply, updated in rows:
             yield dict(
+                **flags.get(state, {}),
                 operation=key,
                 evidence_ids=[
                     r[0]
@@ -413,6 +447,8 @@ class Journal:
             ):
                 raise UserError("invalid_delivery_state")
             rows = self._members(key)
+            if self.db.execute("SELECT 1 FROM publish_tickets WHERE operation=?", (key,)).fetchone():
+                raise UserError("receipt_conflict")
             if (
                 verified_absent
                 and confirmed is None

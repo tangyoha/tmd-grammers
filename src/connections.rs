@@ -365,6 +365,31 @@ impl FilePool {
     where
         F: Future<Output = std::result::Result<T, InvocationError>>,
     {
+        let response = self.invoke_control(target, || Ok(call())).await;
+        self.check_session().map_err(ControlError::Stopped)?;
+        response
+    }
+
+    /// A final send must retain its own reply, even when observing it or a
+    /// sibling's error stops the session. Subsequent calls still stop at the gate.
+    pub(crate) async fn publish_rpc<T, F>(
+        &self,
+        call: impl FnOnce() -> Result<F>,
+    ) -> std::result::Result<T, ControlError>
+    where
+        F: Future<Output = std::result::Result<T, InvocationError>>,
+    {
+        self.invoke_control(None, call).await
+    }
+
+    async fn invoke_control<T, F>(
+        &self,
+        target: Option<i32>,
+        call: impl FnOnce() -> Result<F>,
+    ) -> std::result::Result<T, ControlError>
+    where
+        F: Future<Output = std::result::Result<T, InvocationError>>,
+    {
         loop {
             self.wait_ready().await.map_err(ControlError::Stopped)?;
             let at = self
@@ -385,7 +410,7 @@ impl FilePool {
             let epoch = self.desktop.epoch(dc);
             self.media_marker(dc).map(|tag| (dc, epoch, tag))
         });
-        let result = call().await;
+        let result = call().map_err(ControlError::Stopped)?.await;
         if let Err(error) = &result {
             self.observe_primary(error);
             if matches!(error,InvocationError::Rpc(r) if r.code == 401 && r.is("AUTH_KEY_UNREGISTERED"))
@@ -401,7 +426,6 @@ impl FilePool {
                 }
             }
         }
-        self.check_session().map_err(ControlError::Stopped)?;
         result.map_err(ControlError::Rpc)
     }
 

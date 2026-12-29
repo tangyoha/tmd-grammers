@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use tdl_rust::transfer::final_path as handle_path;
 
-fn dir(path: &Path, create: bool) -> Result<File> {
+pub(in crate::ipc) fn dir(path: &Path, create: bool) -> Result<File> {
     if create
         && let Err(err) = fs::create_dir(path)
         && err.kind() != ErrorKind::AlreadyExists

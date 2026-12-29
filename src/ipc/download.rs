@@ -61,47 +61,12 @@ pub(super) fn receipt(path: &Path, key: &str) -> PathBuf {
     path.with_file_name(format!(".tdl-{key}.sha256"))
 }
 
-// Keep the original 64-byte digest format. The separate, exclusive receipt
-// authorizes cleanup of just one published file, never an identical replacement.
-pub(super) fn owner_receipt(
-    path: &Path,
-    key: &str,
-    digest: &str,
-    identity: [u8; 32],
-) -> (PathBuf, [u8; 32]) {
-    let mut hash = Sha256::new();
-    hash.update(b"tmd-owner-v1\0");
-    hash.update(key.as_bytes());
-    hash.update(identity);
-    // A stale receipt must not block a fresh publication at the same path.
-    let name = format!(".tdl-{:x}.owner", hash.clone().finalize());
-    hash.update(digest.as_bytes());
-    (path.with_file_name(name), hash.finalize().into())
-}
-
-pub(super) fn record_owner(
-    receipts: &Receipts,
-    path: &Path,
-    key: &str,
-    digest: &str,
-    identity: [u8; 32],
-) {
-    let (marker, proof) = owner_receipt(path, key, digest, identity);
-    // A missing/unwritable marker means retain the file. Never overwrite an
-    // existing entry or make download completion depend on optional cleanup.
-    if matches!(paths::regular(&marker), Ok(None))
-        && let Ok(target) = receipts.target(&marker)
-    {
-        let _ = queue::Check::Record(target).verify(proof);
-    }
-}
-
 pub(super) fn expected_digest(
     receipts: &Receipts,
     path: &Path,
     key: &str,
 ) -> Result<Option<String>> {
-    let Some((mut file, _)) = receipts.open(receipt(path, key), false)? else {
+    let Some(mut file) = receipts.open(&receipt(path, key))? else {
         return Ok(None);
     };
     let mut bytes = [0u8; 64];
@@ -272,19 +237,6 @@ impl Service<'_> {
             self.cleanup_pending.set(self.cleanup_pending.get() + 1);
         }
         let digest = queue::hex_digest(disk.verified_sha256.ok_or("missing_verification")?);
-        if let Some(identity) = disk.published_identity
-            && let Ok(receipts) = self.root.receipts(true)
-        {
-            // Only a freshly published download can establish ownership. The
-            // verified-skip path must never issue or refresh a cleanup receipt.
-            let out = out.clone();
-            let key = key.to_owned();
-            let digest = digest.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                record_owner(&receipts, &out.path, &key, &digest, identity)
-            })
-            .await;
-        }
         Ok(
             json!({"bytes":item.size,"sha256":digest,"skipped":false,"reused_bytes":accounting.reused(item.size),"cleanup_pending":disk.cleanup_pending,"part_retries":accounting.retries.get(),"part_size":part_size,"verify_ms":disk.verification.as_millis() as u64}),
         )
@@ -348,6 +300,52 @@ mod restart;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_only_matches_the_topic_path_that_created_it() {
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!("tmd-topics-{}", getrandom::u64().unwrap()));
+        let profile = tmp.join("profile");
+        let media = tmp.join("media");
+        fs::create_dir_all(&profile).unwrap();
+        let mut item = Item {
+            peer: "-1001234567890".into(),
+            message_id: 12,
+            media_id: "document:42".into(),
+            size: 4,
+            path: "chat/Topic_41/file.mp4".into(),
+        };
+        let hash = Sha256::digest(b"data");
+        {
+            let root = paths::Root::open(&media, &profile).unwrap();
+            let first = root.output(&item.path, true).unwrap();
+            let key = item.key(55, first.stable()).unwrap();
+            fs::write(&first.path, b"data").unwrap();
+            verifier(&root, &first.path, &key).unwrap()(hash.into()).unwrap();
+            assert!(!receipt(&first.path, &key).exists());
+        }
+        {
+            let root = paths::Root::open(&media, &profile).unwrap();
+            let receipts = root.receipts(false).unwrap();
+            let check = |item: &Item| {
+                let out = root.output(&item.path, false)?;
+                let key = item.key(55, out.stable())?;
+                let expected = expected_digest(&receipts, &out.path, &key)?;
+                complete(&out.path, expected, item.size, watch::channel(false).1)
+            };
+            assert_eq!(check(&item).unwrap().unwrap()["skipped"], true);
+            // A layout change may put the same message under a different folder.
+            item.path = "chat/Topic_42/file.mp4".into();
+            let other = root.output(&item.path, true).unwrap();
+            fs::write(&other.path, b"data").unwrap();
+            assert_eq!(check(&item), Err("output_exists"));
+            let key = item.key(55, other.stable()).unwrap();
+            fs::write(receipt(&other.path, &key), format!("{hash:x}")).unwrap();
+            assert_eq!(check(&item).unwrap().unwrap()["skipped"], true);
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[test]
     fn legacy_skip_is_read_only_and_bad_central_receipts_are_not_bypassed() {
         use std::fs;
