@@ -39,43 +39,16 @@ def payload():
     )
 
 
-class Attempt:
-    """A caller-owned counter sharing the test journal's connection."""
+def begin(journal, job, **options):
+    with journal.transaction():
+        return journal.begin(job, **options)
 
-    def __init__(self, journal):
-        self.db = journal.db
-        self.db.execute("CREATE TABLE attempts (n INTEGER)")
-        self.db.execute("INSERT INTO attempts VALUES (0)")
-        self.calls = []
-        self.commits = []
-        self.ticket = None
-        journal.ticket_handler = self.collect
 
-    def adjust(self, db, delta):
-        if db is not self.db or not db.in_transaction:
-            raise AssertionError("outside the journal transaction")
-        (state,) = db.execute("SELECT state FROM deliveries").fetchone()
-        self.calls.append((delta, state))
-        db.execute("UPDATE attempts SET n = n + ?", (delta,))
-
-    def stage(self, db, ticket):
-        self.ticket = ticket
-        self.adjust(db, 0)
-        return True
-
-    def collect(self, db, ticket, unknown):
-        if ticket != self.ticket:
-            raise AssertionError("wrong ticket")
-        self.adjust(db, int(bool(unknown)))
-
-    def settled(self, unknown):
-        if self.db.in_transaction:
-            raise AssertionError("uncommitted receipt")
-        self.commits.append(unknown)
-
-    @property
-    def count(self):
-        return self.db.execute("SELECT n FROM attempts").fetchone()[0]
+def finish(journal, key, state, ids=None):
+    """Store the outcome of a send."""
+    ids = ids or [None] * len(journal._members(key))
+    with journal.transaction():
+        journal._record(key, state, ids, None if state == "confirmed" else state)
 
 
 class JournalCase(unittest.IsolatedAsyncioTestCase):
@@ -111,7 +84,7 @@ class JournalCase(unittest.IsolatedAsyncioTestCase):
 
 class JournalTests(JournalCase):
     def test_cli_will_not_reconcile_against_a_live_application(self):
-        key, _, _ = self.journal.begin(payload())
+        key, _, _ = begin(self.journal, payload())
         argv = ["reconcile", str(self.path), "--operation", key, "--verified-absent"]
         with patch.object(sys, "argv", argv), patch.object(
             sys, "stderr", io.StringIO()
@@ -124,51 +97,61 @@ class JournalTests(JournalCase):
             self.assertNotIn("Traceback", err.getvalue())
         self.assertEqual(next(self.journal.unresolved())["state"], "pending")
 
+    def test_cli_does_not_accept_abbreviated_decisions_or_initialize_a_wrong_file(self):
+        key, _, _ = begin(self.journal, payload())
+        self.journal.close()
+        other = self.root / "other.db"
+        other.touch()
+        for argv in ([str(other), "--operation", key, "--verified-absent"], [str(self.path), "--operation", key, "--v"]):
+            with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                reconcile(argv)
+        self.assertEqual(other.read_bytes(), b"")
+        current = Journal(self.path)
+        self.addCleanup(current.close)
+        self.assertEqual(next(current.unresolved())["state"], "pending")
+
     def album(self, *ids, group="7", **extra):
         return dict(payload(), members=[dict(member(i, group), **extra) for i in ids])
 
     def test_only_a_proven_non_send_can_be_reshaped(self):
-        for settle in (dict(), dict(rejected=True), dict(retryable=True), dict(ids=[17])):
-            with self.subTest(settle):
-                base = 100 * (1 + len(list(self.journal.unresolved())))
-                first = self.album(base, base + 1)
-                key, body, _ = self.journal.begin(first)
+        for base, (state, ids) in enumerate(
+            (("pending", None), ("unknown", None), ("unknown", [17, None]), ("rejected", None), ("ready", None)), 1
+        ):
+            with self.subTest(state=state, ids=ids):
+                base *= 100
+                key, body, _ = begin(self.journal, self.album(base, base + 1))
                 random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
-                self.journal.finish(key, **settle)
+                if state != "pending":
+                    finish(self.journal, key, state, ids)
                 changed = self.album(base, base + 1, base + 2, group="8", text="edited")
                 with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-                    self.journal.begin(changed)
-                if not (settle.get("rejected") or settle.get("retryable")):
+                    begin(self.journal, changed)
+                if state in ("pending", "unknown"):
                     with self.assertRaisesRegex(UserError, "send_review"):
-                        self.journal.begin(changed, retry=True)
+                        begin(self.journal, changed, retry=True)
                     self.assertEqual({i: r for i, r, _ in self.journal._members(key)}, random_ids)
                     continue
-                _, body, _ = self.journal.begin(changed, retry=True)
+                _, body, _ = begin(self.journal, changed, retry=True)
                 self.assertEqual({m["message_id"]: m["random_id"] for m in body["members"][:2]}, random_ids)
 
     def test_a_split_retry_keeps_the_random_id_of_a_member_left_out(self):
-        key, body, _ = self.journal.begin(self.album(8, 9))
+        key, body, _ = begin(self.journal, self.album(8, 9))
         random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
-        self.journal.finish(key, rejected=True)
+        finish(self.journal, key, "rejected")
         for mid in (8, 9):
-            _, body, _ = self.journal.begin(self.album(mid), retry=True)
+            _, body, _ = begin(self.journal, self.album(mid), retry=True)
             self.assertEqual(body["members"][0]["random_id"], random_ids[mid])
 
     def test_a_retry_never_repeats_a_confirmed_member(self):
-        key, _, _ = self.journal.begin(self.album(8, 9))
-        self.journal.finish(key, [81, None])
+        key, _, _ = begin(self.journal, self.album(8, 9))
+        finish(self.journal, key, "unknown", [81, None])
         self.assertEqual(self.journal.member_states(41, 93, [8, 9]), {8: "confirmed", 9: "review"})
         for ids in ((8, 10), (9,), (8, 9)):
             with self.assertRaisesRegex(UserError, "send_review"):
-                self.journal.begin(self.album(*ids), retry=True)
+                begin(self.journal, self.album(*ids), retry=True)
         self.journal.reconcile(key, confirmed=[81, 82])
         self.assertEqual(self.journal.member_states(41, 93, [8, 9, 10]), dict.fromkeys((8, 9), "confirmed"))
-        self.assertEqual(self.journal.begin(self.album(8, 9), retry=True)[2], [81, 82])
-
-    def test_a_retry_does_not_interrupt_a_request_in_progress(self):
-        self.journal.begin(payload())
-        with self.assertRaises(SendUnknown):
-            self.journal.begin(payload(), retry=True)
+        self.assertEqual(begin(self.journal, self.album(8, 9), retry=True)[2], [81, 82])
 
     async def test_scope_guard_does_not_change_the_operation_or_its_fingerprint(self):
         client = self.client("scope")
@@ -187,26 +170,25 @@ class JournalTests(JournalCase):
             for value in [True, False, -1, 0, 2**31, 3.0, "5"] + extra:
                 with self.subTest(field=field, value=value):
                     with self.assertRaisesRegex(ValueError, "invalid_" + field):
-                        self.journal.begin(dict(payload(), **{field: value}))
+                        begin(self.journal, dict(payload(), **{field: value}))
         self.assertEqual(list(self.journal.unresolved()), [])
-        self.journal.begin(dict(payload(), reply=1, topic=2))
+        begin(self.journal, dict(payload(), reply=1, topic=2))
 
     async def test_general_alias_blocks_legacy_overlap_and_never_sends_a_fake_reply(self):
         legacy = dict(payload(), topic=1)
         with self.assertRaisesRegex(ValueError, "invalid_topic"):
-            self.journal.begin(legacy)
+            begin(self.journal, legacy)
         # A pre-upgrade row must still block a canonical General destination.
         key = "a" * 64
         with self.journal.transaction():
             self.journal.db.execute(
-                "INSERT INTO deliveries VALUES(?,?,?,?,?,1,NULL,'pending',NULL,0)",
+                "INSERT INTO deliveries VALUES(?,?,?,?,?,1,NULL,'confirmed',NULL,0)",
                 (key, "b" * 64, legacy["source"], legacy["target"], legacy["mode"]),
             )
             self.journal.db.execute(
-                "INSERT INTO members VALUES(?,0,?,'71',NULL)",
+                "INSERT INTO members VALUES(?,0,?,'71',47)",
                 (key, legacy["members"][0]["message_id"]),
             )
-        self.journal.finish(key, ids=[47])
         client = self.client()
         with self.assertRaisesRegex(ValueError, "invalid_topic"):
             await client.deliver(self.journal, **legacy)
@@ -266,25 +248,25 @@ class JournalTests(JournalCase):
             {"file": {"path": "New/clip.mp4", "sha256": "1" * 64}},
         ):
             with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-                self.journal.begin(dict(p, members=[dict(m, **change)]))
+                begin(self.journal, dict(p, members=[dict(m, **change)]))
 
     def test_relocation_requires_confirmation_and_a_known_fingerprint(self):
         p = dict(payload(), mode="upload")
         m = p["members"][0]
         m["file"] = {"path": "old/a", "sha256": "0" * 64}
-        op, _, _ = self.journal.begin(p)
+        op, _, _ = begin(self.journal, p)
         m["file"]["path"] = "new/a"
         with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-            self.journal.begin(p)
-        self.journal.finish(op, [12])
+            begin(self.journal, p)
+        finish(self.journal, op, "confirmed", [12])
         # Simulate a pre-upgrade database with only the original full hash.
         self.journal.db.execute("DELETE FROM upload_fingerprints")
         with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-            self.journal.begin(p)
+            begin(self.journal, p)
         m["file"]["path"] = "old/a"
-        self.assertEqual(self.journal.begin(p), (op, None, [12]))
+        self.assertEqual(begin(self.journal, p), (op, None, [12]))
         m["file"]["path"] = "new/a"
-        self.assertEqual(self.journal.begin(p), (op, None, [12]))
+        self.assertEqual(begin(self.journal, p), (op, None, [12]))
 
     async def test_lost_response_is_frozen_even_when_the_source_is_edited(self):
         client = self.client("uncertain")
@@ -307,12 +289,10 @@ class JournalTests(JournalCase):
 
     async def test_partial_album_never_retries_or_deletes(self):
         client = self.client("partial")
-        attempt = Attempt(self.journal)
         p = payload()
         p["members"] = [member(9, "551"), member(15, "551")]
         with self.assertRaises(SendUnknown):
-            await client.deliver(self.journal, **p, attempt=attempt)
-        self.assertEqual(attempt.count, 1)
+            await client.deliver(self.journal, **p)
         row = next(self.journal.unresolved())
         self.assertEqual(
             [m["state"] for m in row["messages"]], ["confirmed", "unknown"]
@@ -333,30 +313,30 @@ class JournalTests(JournalCase):
         self.assertEqual(self.calls("send"), 1)
 
     def test_crash_is_frozen_and_explicit_absence_reuses_the_random_id(self):
-        key, body, _ = self.journal.begin(payload())
+        key, body, _ = begin(self.journal, payload())
         old_random = body["members"][0]["random_id"]
         self.journal.close()
         again = Journal(self.path)
         self.addCleanup(again.close)
         again.bind(41)
         with self.assertRaises(SendUnknown):
-            again.begin(payload())
+            begin(again, payload())
         again.reconcile(key, verified_absent=True)
-        key2, rearmed, _ = again.begin(payload())
+        key2, rearmed, _ = begin(again, payload())
         self.assertEqual(key, key2)
         self.assertEqual(rearmed["members"][0]["random_id"], old_random)
 
     def test_member_states_answer_for_each_member_on_this_route(self):
         states = lambda *ids, target=93, **kw: self.journal.member_states(41, target, ids, **kw)
-        key, _, _ = self.journal.begin(self.album(8, 9))
+        key, _, _ = begin(self.journal, self.album(8, 9))
         self.assertEqual(states(8, 9, 10), {8: "pending", 9: "pending"})
-        self.journal.finish(key, [81, None])
+        finish(self.journal, key, "unknown", [81, None])
         self.assertEqual(states(8, 9), {8: "confirmed", 9: "review"})
         self.assertEqual(states(8, topic=5), {})
         self.assertEqual(states(8, target=94), {})
 
     def test_lease_separates_a_crash_from_a_live_sender(self):
-        key, _, _ = self.journal.begin(payload())
+        key, _, _ = begin(self.journal, payload())
         self.journal.bind(41)
         current = Journal(self.path)
         self.addCleanup(current.close)
@@ -368,7 +348,7 @@ class JournalTests(JournalCase):
         self.journal.close()
         current.reconcile(key, confirmed=[86])
         current.bind(41)
-        self.assertEqual(current.begin(payload())[2], [86])
+        self.assertEqual(begin(current, payload())[2], [86])
 
     def test_album_partitions_must_be_disjoint_and_canonical(self):
         p = payload()
@@ -380,44 +360,41 @@ class JournalTests(JournalCase):
             [member(5, "7"), member(4, "7")],
         ]:
             with self.assertRaises((UserError, ValueError)):
-                self.journal.begin(dict(p, members=bad))
+                begin(self.journal, dict(p, members=bad))
         for low in (1, 3):
-            key, _, _ = self.journal.begin(
-                dict(p, members=[member(low, "8"), member(low + 1, "8")])
+            key, _, _ = begin(
+                self.journal, dict(p, members=[member(low, "8"), member(low + 1, "8")])
             )
-            self.journal.finish(key, [low + 10, low + 11])
+            finish(self.journal, key, "confirmed", [low + 10, low + 11])
         for overlap in [[member(1)], [member(2, "8"), member(3, "8")]]:
             with self.assertRaisesRegex(UserError, "operation_payload_mismatch"):
-                self.journal.begin(dict(p, members=overlap))
+                begin(self.journal, dict(p, members=overlap))
 
-    def test_malformed_partial_receipts_cannot_be_rearmed(self):
-        key, _, _ = self.journal.begin(
-            dict(payload(), members=[member(1, "8"), member(2, "8")])
-        )
-        self.assertEqual(self.journal.finish(key, [17]), "unknown")
-        row = next(self.journal.unresolved())
-        self.assertEqual(row["evidence_ids"], [17])
-        self.assertEqual([x["remote_id"] for x in row["messages"]], [None, None])
-        with self.assertRaisesRegex(UserError, "receipt_conflict"):
-            self.journal.reconcile(key, verified_absent=True)
-        self.journal.reconcile(key, confirmed=[18, 17])
+    def test_unassigned_receipts_of_an_older_version_cannot_be_rearmed(self):
+        for mid, evidence in ((1, [17]), (3, [])):
+            with self.subTest(evidence=evidence):
+                key, _, _ = begin(self.journal, self.album(mid, mid + 1))
+                finish(self.journal, key, "unknown")
+                self.db.execute("UPDATE deliveries SET reason='malformed' WHERE operation=?", (key,))
+                self.db.executemany("INSERT INTO receipt_evidence VALUES(?,?)", [(key, i) for i in evidence])
+                row = next(self.journal.unresolved())
+                self.assertEqual((row["operation"], row["evidence_ids"]), (key, evidence))
+                with self.assertRaisesRegex(UserError, "receipt_conflict"):
+                    self.journal.reconcile(key, verified_absent=True)
+                self.journal.reconcile(key, confirmed=[18, 17] if mid == 1 else [19, 20])
 
     async def test_cancellation_precedes_intent_and_flood_keeps_it(self):
         client = self.client("slow")
         await client.start()
         stop = asyncio.Event()
-        attempt = Attempt(self.journal)
         async with client._connection.lock:
             task = asyncio.create_task(
-                client.deliver(
-                    self.journal, **payload(), cancelled=stop.is_set, attempt=attempt
-                )
+                client.deliver(self.journal, **payload(), cancelled=stop.is_set)
             )
             await asyncio.sleep(0)
             stop.set()
         with self.assertRaises(DownloadCancelled):
             await task
-        self.assertEqual(attempt.calls, [])
         self.assertEqual(list(self.journal.unresolved()), [])
         self.assertNotIn("send", self.log.read_text().splitlines())
         with self.assertRaisesRegex(UserError, "flood_wait"):
@@ -442,18 +419,6 @@ class JournalTests(JournalCase):
         other._hello["expected_binding"] = current.binding
         with self.assertRaisesRegex(UserError, "account_mismatch"):
             await other.start()
-
-    async def test_success_without_ids_does_not_authorize_a_replay(self):
-        client = self.client("missing_receipt")
-        attempt = Attempt(self.journal)
-        with self.assertRaises(SendUnknown):
-            await client.deliver(self.journal, **payload(), attempt=attempt)
-        self.assertEqual(attempt.count, 1)
-        row = next(self.journal.unresolved())
-        self.assertEqual(row["state"], "unknown")
-        with self.assertRaisesRegex(UserError, "receipt_conflict"):
-            self.journal.reconcile(row["operation"], verified_absent=True)
-        self.journal.reconcile(row["operation"], confirmed=[32])
 
     async def test_pipe_loss_while_waiting_for_writer_is_definitely_unsent(self):
         client = self.client()
@@ -492,35 +457,31 @@ class JournalTests(JournalCase):
 
     async def test_cancelled_waiter_keeps_rejection_from_original_send(self):
         client = self.client("stop_send")
-        attempt = Attempt(self.journal)
         started = asyncio.Event()
         sending = asyncio.create_task(
             client.deliver(
                 self.journal,
                 **payload(),
                 progress=lambda _: started.set(),
-                attempt=attempt,
             )
         )
         await asyncio.wait_for(started.wait(), 10)
         sending.cancel()
         with self.assertRaisesRegex(UserError, "send_rejected"):
             await asyncio.wait_for(sending, 5)
-        self.assertEqual(attempt.calls, [(0, "pending"), (0, "rejected")])
         self.assertEqual(next(self.journal.unresolved())["state"], "rejected")
 
     async def test_writer_rechecks_the_connection_and_account_before_reserving(self):
         client = self.client()
         await client.start()
         conn = client._connection
-        attempt = Attempt(self.journal)
         for attr, value, code in (
             ("_connection", protocol.Connection(), "send_not_sent"),
             ("identity", {"id": "42"}, "account_mismatch"),
         ):
             async with conn.lock:
                 task = asyncio.create_task(
-                    client.deliver(self.journal, **payload(), attempt=attempt)
+                    client.deliver(self.journal, **payload())
                 )
                 await asyncio.sleep(0)
                 self.assertTrue(client._writes.locked())
@@ -529,7 +490,6 @@ class JournalTests(JournalCase):
                 self.assertRaisesRegex(UserError, code),
             ):
                 await task
-        self.assertEqual(attempt.calls, [])
         self.assertEqual(list(self.journal.unresolved()), [])
         self.assertNotIn("send", self.log.read_text().splitlines())
 
@@ -538,7 +498,6 @@ class JournalTests(JournalCase):
         await client.start()
         conn = client._connection
         conn.serial = 999
-        attempt = Attempt(self.journal)
         observer = sqlite3.connect(self.path)
         self.addCleanup(observer.close)
         seen = []
@@ -552,7 +511,6 @@ class JournalTests(JournalCase):
             if op == "send_prepare":
                 self.assertEqual(data["id"], 1000)
                 self.assertEqual(data["request"]["args"]["job"]["source_scope"]["id"], 42)
-                self.assertEqual(attempt.calls, [])
                 self.assertIsNone(observer.execute("SELECT state FROM deliveries").fetchone())
             return encode(data, limit)
 
@@ -563,13 +521,11 @@ class JournalTests(JournalCase):
             op = json.loads(data)["request"]["op"]
             if op in ("send_prepare", "send"):
                 self.assertEqual(
-                    observer.execute("SELECT state,n,phase FROM deliveries,attempts,publish_attempts").fetchone(),
-                    ("publishing", 0, "staging" if op == "send_prepare" else "linked"),
+                    observer.execute("SELECT state,phase FROM deliveries,publish_tickets").fetchone(),
+                    ("pending", "staging" if op == "send_prepare" else "linked"),
                 )
             if op == "send_ack":
-                self.assertEqual(
-                    observer.execute("SELECT state,n FROM deliveries,attempts").fetchone(), ("confirmed", 0)
-                )
+                self.assertEqual(observer.execute("SELECT state FROM deliveries").fetchone(), ("confirmed",))
                 self.assertEqual(observer.execute("SELECT COUNT(*) FROM publish_acks").fetchone(), (1,))
             seen.append(op)
             write(data)
@@ -579,165 +535,89 @@ class JournalTests(JournalCase):
             patch.object(conn.proc.stdin, "write", send),
         ):
             for duplicate in (False, True):
-                result = await client.deliver(
-                    self.journal, **payload(), source_topic=42, attempt=attempt
-                )
+                result = await client.deliver(self.journal, **payload(), source_topic=42)
                 self.assertEqual(result["duplicate"], duplicate)
         self.assertEqual(conn.serial, 1003)
         self.assertEqual(seen, ["send_prepare", "send", "send_status", "send_ack"])
-        self.assertEqual(attempt.calls, [(0, "pending"), (0, "confirmed")])
-        self.assertEqual(attempt.commits, [set()])
-        self.assertIs(UserClient.durable_publish_tickets, True)
-        self.assertFalse(getattr(UserClient, "atomic_delivery_attempts", False))
 
-    async def test_no_reservation_or_finish_on_busy_or_oversize(self):
+    async def test_no_reservation_on_busy_or_oversize(self):
         client = self.client()
         await client.start()
-        attempt = Attempt(self.journal)
-        with patch.object(self.journal, "finish") as finish:
-            with (
-                patch.object(client._connection, "pending", dict.fromkeys(range(16))),
-                self.assertRaisesRegex(UserError, "^busy$"),
-            ):
-                await client.deliver(self.journal, **payload(), attempt=attempt)
-            large = payload()
-            large["members"][0]["text"] = "a" * protocol.LIMIT
-            with self.assertRaisesRegex(UserError, "^request_too_large$"):
-                await client.deliver(self.journal, **large, attempt=attempt)
-            finish.assert_not_called()
-        self.assertEqual(attempt.calls, [])
+        with (
+            patch.object(client._connection, "pending", dict.fromkeys(range(16))),
+            self.assertRaisesRegex(UserError, "^busy$"),
+        ):
+            await client.deliver(self.journal, **payload())
+        large = payload()
+        large["members"][0]["text"] = "a" * protocol.LIMIT
+        with self.assertRaisesRegex(UserError, "^request_too_large$"):
+            await client.deliver(self.journal, **large)
         self.assertEqual(list(self.journal.unresolved()), [])
         self.assertNotIn("send", self.log.read_text().splitlines())
 
-    async def test_failed_reservation_or_commit_restores_the_retry_and_evidence(self):
+    async def test_failed_reservation_restores_the_retry(self):
         client = self.client()
-        journal = self.journal
-        key, _, _ = journal.begin(self.album(8, 9))
-        journal.finish(key, rejected=True)
-        proof, _, _ = journal.begin(self.album(10, 11))
-        journal.finish(proof, [71])
-        original = journal._members(key)
-        attempt = Attempt(journal)
-        journal.db.execute(
-            "CREATE TABLE deferred (k TEXT REFERENCES deliveries(operation) "
-            "DEFERRABLE INITIALLY DEFERRED)"
+        key, _, _ = begin(self.journal, self.album(8, 9))
+        finish(self.journal, key, "rejected")
+        original = self.journal._members(key)
+        self.db.execute(
+            "CREATE TRIGGER full BEFORE INSERT ON publish_tickets BEGIN SELECT RAISE(ABORT, 'storage'); END"
         )
-        committed = []
-
-        def stage(db, ticket):
-            attempt.adjust(db, 1)
-            if not defer:
-                raise ValueError("reservation")
-            db.execute("INSERT INTO deferred VALUES ('missing')")
-            return True
-
-        attempt.stage = stage
-        attempt.settled = committed.append
-        with patch.object(journal, "finish") as finish:
-            for defer, error in ((False, ValueError), (True, sqlite3.IntegrityError)):
-                with self.assertRaises(error):
-                    await client.deliver(
-                        journal, **self.album(8, 9), retry=True, attempt=attempt
-                    )
-                self.assertFalse(journal.db.in_transaction)
-                self.assertEqual(journal._members(key), original)
-                self.assertEqual([m for row in journal.unresolved() for m in row["evidence_ids"]], [71])
-                self.assertIsNone(journal.db.execute("SELECT * FROM withdrawn").fetchone())
-                self.assertEqual(attempt.count, 0)
-            finish.assert_not_called()
-        self.assertEqual(committed, [])
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "storage"):
+            await client.deliver(self.journal, **self.album(8, 9), retry=True)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.journal._members(key), original)
+        self.assertIsNone(self.db.execute("SELECT * FROM withdrawn").fetchone())
         self.assertNotIn("send", self.log.read_text().splitlines())
 
-    async def test_only_durable_ambiguous_publications_charge(self):
-        attempt = Attempt(self.journal)
-        mid = 0
-        for mode, error, state, total in (
-            ("error_send_unknown", SendUnknown, "review", 1),
-            ("error_flood_wait", UserError, "ready", 1),
-            ("error_send_not_sent", UserError, "ready", 1),
-            ("error_send_cancelled", DownloadCancelled, "ready", 1),
-            ("refused", UserError, "rejected", 1),
-            ("error_channel_private", UserError, "rejected", 1),
-            ("error_wrong_message", UserError, "rejected", 1),
-            ("error_invalid_queue_hash", UserError, "rejected", 1),
-            ("error_read_queue_hash", UserError, "rejected", 1),
-            ("error_rpc_bad_request", UserError, "rejected", 1),
-            ("error_random", UserError, "rejected", 1),
-            ("error_missing_file", UserError, "rejected", 1),
-            ("error_timeout", SendUnknown, "review", 2),
-            ("error_random_id_duplicate", SendUnknown, "review", 3),
-            ("global_flood", UserError, "review", 4),
-            ("error_new_code", SendUnknown, "review", 5),
-            ("error_session", SendUnknown, "review", 6),
-            ("error_rpc", SendUnknown, "review", 7),
-            ("error_invalid_io", SendUnknown, "review", 8),
-            ("error_dc_auth", SendUnknown, "review", 9),
-        ):
+    async def test_only_a_started_send_without_an_answer_needs_a_review(self):
+        for mid, (mode, error, state) in enumerate((
+            ("error_flood_wait", UserError, "ready"),
+            ("error_send_not_sent", UserError, "ready"),
+            ("error_send_cancelled", DownloadCancelled, "ready"),
+            ("refused", UserError, "rejected"),
+            ("error_channel_private", UserError, "rejected"),
+            ("error_missing_file", UserError, "rejected"),
+            ("error_send_unknown", SendUnknown, "review"),
+            ("error_timeout", SendUnknown, "review"),
+            ("error_random_id_duplicate", SendUnknown, "review"),
+            ("error_new_code", SendUnknown, "review"),
+            ("missing_receipt", SendUnknown, "review"),
+            ("global_flood", UserError, "review"),
+        ), 1):
             with self.subTest(mode=mode):
                 client = self.client(mode)
-                mid += 1
                 with self.assertRaises(error) as caught:
-                    await client.deliver(
-                        self.journal, **dict(payload(), members=[member(mid)]), retry=True, attempt=attempt
-                    )
+                    await client.deliver(self.journal, **self.album(mid), retry=True)
                 self.assertIs(type(caught.exception), error)
-                if mode == "global_flood":
-                    # A broadcast stops this generation. Only a fresh worker
-                    # can inspect its ticket and tell us whether it was armed.
-                    self.assertEqual(str(caught.exception), "send_review")
-                    self.assertEqual(attempt.count, total - 1)
-                    await client.close()
-                    client = self.client()
-                    await client.recover_tickets(self.journal)
-                self.assertEqual(self.journal.member_states(41, 93, [mid])[mid], state)
-                self.assertEqual(attempt.count, total)
-                if mode != "global_flood":
-                    self.assertEqual(attempt.commits[-1], {mid} if state == "review" else set())
+                self.assertEqual(self.journal.member_states(41, 93, [mid]), {mid: state})
                 await client.close()
-
-    async def test_settlement_failure_rolls_back_and_restarts_only_accounting(self):
-        client = self.client("refused")
-        attempt = Attempt(self.journal)
-
-        def fail(db, ticket, unknown):
-            attempt.adjust(db, 1)
-            raise ValueError("settle")
-
-        self.journal.ticket_handler = fail
-        with self.assertRaisesRegex(ValueError, "^settle$"):
-            await client.deliver(self.journal, **payload(), attempt=attempt)
-        self.assertEqual(attempt.count, 0)
-        self.assertEqual(next(self.journal.unresolved())["state"], "pending")
-        self.journal.ticket_handler = attempt.collect
-        await client.recover_tickets(self.journal)
-        self.assertEqual(next(self.journal.unresolved())["state"], "rejected")
-        self.assertEqual(attempt.count, 0)
-        self.assertEqual(self.calls("send"), 1)
+        # A broadcast stopped the last worker before it could answer. The next one can.
+        for flag in ("active", "review"):
+            row = next(r for r in self.journal.unresolved() if r["messages"][0]["source_id"] == mid)
+            self.assertTrue(row[flag])
+            await self.client().recover_tickets(self.journal)
 
     async def test_receipt_failure_cannot_lose_a_worker_result(self):
         client = self.client()
-        attempt = Attempt(self.journal)
         self.journal.db.execute(
             "CREATE TRIGGER full BEFORE UPDATE OF state ON deliveries WHEN NEW.state='confirmed' "
             "BEGIN SELECT RAISE(ABORT, 'storage'); END"
         )
         with self.assertRaisesRegex(sqlite3.IntegrityError, "storage"):
-            await client.deliver(self.journal, **payload(), attempt=attempt)
-        self.assertEqual(attempt.count, 0)
+            await client.deliver(self.journal, **payload())
         row = next(self.journal.unresolved())
         self.assertTrue(row["active"])
         self.assertIsNone(row["messages"][0]["remote_id"])
         self.journal.db.execute("DROP TRIGGER full")
-        result = await client.deliver(self.journal, **payload(), attempt=attempt)
+        result = await client.deliver(self.journal, **payload())
         self.assertEqual(result["ids"], [47])
         self.assertTrue(result["duplicate"])
         self.assertEqual(self.calls("send"), 1)
-        self.assertEqual(attempt.count, 0)
 
     async def test_flood_on_a_heartbeat_does_not_refund_a_send(self):
         client = self.client("stop_send")
         await client.start()
-        attempt = Attempt(self.journal)
         with (
             patch("tmd_grammers.user.time") as clock,
             patch.object(
@@ -747,16 +627,14 @@ class JournalTests(JournalCase):
             clock.monotonic.side_effect = iter([0, 0, 0, 21, 22] + list(range(23, 123)))
             with self.assertRaises(SendUnknown):
                 await asyncio.wait_for(
-                    client.deliver(self.journal, **payload(), attempt=attempt), 5
+                    client.deliver(self.journal, **payload()), 5
                 )
             ping.assert_awaited_once_with("ping")
-        self.assertEqual(attempt.count, 1)
         self.assertEqual(next(self.journal.unresolved())["state"], "unknown")
 
     async def test_cancelling_during_ping_cleanup_preserves_the_send_outcome(self):
         client = self.client()
         await client.start()
-        attempt = Attempt(self.journal)
 
         async def during_cleanup(mid, code):
             final = asyncio.get_running_loop().create_future()
@@ -771,7 +649,7 @@ class JournalTests(JournalCase):
                 return 99, final, False
 
             async def ping(op):
-                path = self.root / attempt.ticket
+                path = self.root / self.db.execute("SELECT ticket FROM publish_tickets").fetchone()[0]
                 record = json.loads(path.read_text())
                 if code:
                     record.update(state="error", started=True, error=code)
@@ -792,12 +670,11 @@ class JournalTests(JournalCase):
             ):
                 clock.monotonic.side_effect = iter([0, 0, 0, 21, 22] + list(range(23, 123)))
                 task = asyncio.create_task(
-                    client.deliver(self.journal, **self.album(mid), attempt=attempt)
+                    client.deliver(self.journal, **self.album(mid))
                 )
                 if code:
                     with self.assertRaisesRegex(UserError, "^flood_wait$"):
                         await asyncio.wait_for(task, 5)
-                    self.assertEqual(attempt.count, 0)
                 else:
                     self.assertEqual((await asyncio.wait_for(task, 5))["ids"], [47])
 
@@ -809,7 +686,6 @@ class JournalTests(JournalCase):
 
     async def test_post_commit_error_is_not_a_worker_response(self):
         client = self.client()
-        attempt = Attempt(self.journal)
 
         await client.start()
         original = client._connection.submit
@@ -821,7 +697,6 @@ class JournalTests(JournalCase):
             return await original(request, progress, before_write, prepare=prepare)
 
         with patch.object(client._connection, "submit", submit), self.assertRaisesRegex(UserError, "flood_wait"):
-            await client.deliver(self.journal, **payload(), attempt=attempt)
-        self.assertEqual(attempt.count, 0)
+            await client.deliver(self.journal, **payload())
         self.assertEqual(next(self.journal.unresolved())["state"], "ready")
         self.assertNotIn("send", self.log.read_text().splitlines())

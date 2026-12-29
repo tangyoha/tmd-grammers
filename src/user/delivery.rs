@@ -3,7 +3,6 @@
 mod entities;
 mod rpc;
 mod upload;
-use super::dto::source_digest;
 use super::{Account, Dialog, Entity, Media, canonical};
 use crate::Result;
 use grammers_client::{
@@ -38,7 +37,6 @@ pub struct Member {
     pub size: Option<u64>,
     pub group_id: Option<String>,
     pub edit_date: Option<i32>,
-    pub source_digest: Option<String>,
     pub text: String,
     pub entities: Vec<Entity>,
     pub file: Option<LocalFile>,
@@ -178,13 +176,6 @@ impl Send {
                 || (m.file.is_some() != (self.mode == Mode::Upload))
                 || (m.file.is_some() && m.media_id.is_none())
                 || (self.mode == Mode::Forward && (!m.text.is_empty() || !m.entities.is_empty()))
-                || m.source_digest.as_ref().is_some_and(|digest| {
-                    self.mode != Mode::Forward
-                        || digest.len() != 64
-                        || !digest
-                            .bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                })
                 || (self.members.len() > 1
                     && (m.media_id.is_none()
                         || m.group_id.is_none()
@@ -257,11 +248,6 @@ fn check_source(
         return Err("content_protected");
     }
     if m.grouped_id.map(|i| i.to_string()) != member.group_id || m.edit_date != member.edit_date {
-        return Err("source_changed");
-    }
-    if let Some(expected) = &member.source_digest
-        && &source_digest(&m.message, m.entities.as_deref().unwrap_or_default()) != expected
-    {
         return Err("source_changed");
     }
     let media = m.media.as_ref().and_then(Media::from_tl);
@@ -555,56 +541,11 @@ mod tests {
             size: Some(7),
             group_id: Some("55".into()),
             edit_date: None,
-            source_digest: None,
             text: String::new(),
             entities: vec![],
             file: None,
         }
     }
-    #[test]
-    fn forward_source_digest_preserves_link_targets_and_utf8() {
-        let link = |url: &str| {
-            e::MessageEntity::TextUrl(t::MessageEntityTextUrl {
-                offset: 0,
-                length: 2,
-                url: url.into(),
-            })
-        };
-        let original = source_digest("图文🚀", &[link("https://example.org/a")]);
-        assert_eq!(
-            original,
-            "6c3b3205b2d082c92707d1248986abafd12753f5df94716173d8bdedae61204b"
-        );
-        assert_ne!(
-            source_digest("图文🚀", &[link("https://example.org/b")]),
-            original
-        );
-        assert_ne!(source_digest("图文🚀", &[]), original);
-    }
-
-    #[test]
-    fn unchanged_formatted_date_can_be_forwarded_and_its_value_is_part_of_the_proof() {
-        let date = |date| {
-            e::MessageEntity::FormattedDate(t::MessageEntityFormattedDate {
-                offset: 0,
-                length: 5,
-                date,
-                relative: true,
-                short_time: false,
-                long_time: false,
-                short_date: false,
-                long_date: false,
-                day_of_week: false,
-            })
-        };
-        assert!(Entity::from_tl(&date(42)).is_none());
-        let first = source_digest("today", &[date(42)]);
-        assert_eq!(source_digest("today", &[date(42)]), first);
-        assert_ne!(source_digest("today", &[date(43)]), first);
-        assert_ne!(source_digest("other", &[date(42)]), first);
-        assert_ne!(source_digest("today", &[]), first);
-    }
-
     #[test]
     fn sender_limits_count_characters_and_preserve_utf16_entity_ranges() {
         for (premium, caption, body) in [(false, 1024, 4096), (true, 4096, 8192)] {
@@ -725,7 +666,6 @@ mod tests {
                 media_id: None,
                 size: None,
                 group_id: None,
-                source_digest: Some(source_digest("", &[])),
                 ..member(8)
             }],
         };
@@ -755,47 +695,6 @@ mod tests {
         header.reply_to_msg_id = Some(41);
         msg.reply_to = Some(header.clone().into());
         assert_eq!(check(&msg), Ok(()));
-        msg.message = "edited within the same second".into();
-        assert_eq!(check(&msg), Err("source_changed"));
-        msg.message.clear();
-        msg.entities = Some(vec![]);
-        assert_eq!(check(&msg), Ok(()));
-        // An unrendered edit must still change the proof on the same source ID.
-        let diff = |old: &str| {
-            e::MessageEntity::DiffReplace(t::MessageEntityDiffReplace {
-                offset: 0,
-                length: 4,
-                old_text: old.to_owned(),
-            })
-        };
-        msg.message = "text".into();
-        msg.entities = Some(vec![diff("private former text")]);
-        let raw = e::Message::Message(msg.clone());
-        let dto = crate::user::Message::from_raw(&raw, &d.chat, 41, &Default::default())
-            .unwrap()
-            .unwrap();
-        assert!(dto.entities.is_empty());
-        assert!(
-            !serde_json::to_string(&dto)
-                .unwrap()
-                .contains("private former text")
-        );
-        let original = Member {
-            source_digest: dto.forward_digest,
-            media_id: None,
-            size: None,
-            group_id: None,
-            ..member(8)
-        };
-        assert!(original.source_digest.is_some());
-        assert!(check_source(&d, &d, &original, &raw, &job).is_ok());
-        msg.entities = Some(vec![diff("changed")]);
-        assert_eq!(
-            check_source(&d, &d, &original, &e::Message::Message(msg.clone()), &job).map(|_| ()),
-            Err("source_changed")
-        );
-        msg.message.clear();
-        msg.entities = None;
         header.reply_to_top_id = Some(42);
         msg.reply_to = Some(header.into());
         assert_eq!(check(&msg), Err("send_not_sent"));

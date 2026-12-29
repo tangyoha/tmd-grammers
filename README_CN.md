@@ -136,11 +136,11 @@ python -m tmd_grammers.reconcile sessions/user-v2.db
 
 自 0.7.2 起，SDK 和引擎要求 IPC v2 支持 `publish_ticket`。请与应用一起升级，备份时同时保留最新投递日志、下载回执和加密账号目录。单独恢复某一侧的旧快照可能破坏发送记录。
 
-绑定日志后，先注册 `journal.ticket_handler` 并执行 `await user.recover_tickets(journal)`，再扫描任务。持久任务的 `attempt.stage(db, ticket)` 将所选成员关联到本次票据并返回 `True`。收到回执或启动恢复时，`ticket_handler(db, ticket, unknown_ids)` 和回执在同一事务内结算。两个回调同步使用传入的连接，不自行提交或等待网络。临时任务返回 `False`，提交后在 `attempt.settled(unknown_ids)` 中更新内存进度。
+绑定日志后、扫描任务前，执行一次 `await user.recover_tickets(journal)`，结算因崩溃或断线而没有收尾的发送。调用方无需另记发送状态，`journal.member_states()` 会给出每条消息是 `confirmed`、`review`、`ready` 还是 `rejected`。
 
-准备、上传暂存、限流和明确拒绝不占次数。引擎在调用 Telegram 前写入即将发布的标记，回复前再保存结果。两次落盘之间崩溃，发送结果无法确定。**第一次出现未知结果就暂停该笔发送，等待人工核对**。单条消息和旧日志中的 `uncertain` 记录也遵循此规则。重启或显式传入 `retry=True` 都不能绕过核对。相册回执不全、已关联票据缺失或凭据冲突时同样需要核对。
+引擎在调用 Telegram 前写入即将发布的标记，回复前再保存结果。两次落盘之间崩溃，或引擎的记录丢失，发送结果就无法确定。**第一次出现未知结果就暂停该笔发送，等待人工核对**。重启或显式传入 `retry=True` 都不能绕过核对。相册回执不全时同样需要核对。尚未发出、限流，以及被 Telegram 以 400、403、406 拒绝的请求都确定没有送达，可以重试。
 
-`--confirmed` 按成员顺序登记核实过的目标消息 ID。`--verified-absent` 只修改投递日志，无法判断应用中哪条任务需要恢复。使用 TMD 3.0.3 时，请在停机后运行 `python -m module.recover_sends sessions/user-v2.db` 核对暂停和未结算的任务。恢复工具在 `Journal.recovery()` 的独占事务中同时处理日志和所选任务，不会发送消息。 核对未送达后，仅原成员和原内容可以沿用旧随机号重试。不要手动删除活动票据。
+只需处理带 `"review": true` 的行。`--confirmed` 按成员顺序登记核实过的目标消息 ID。`--verified-absent` 允许下一次 `retry=True` 沿用原随机号重新发送。带 `"active": true` 的行仍有票据，请先正常启动一次应用，由引擎给出结果。不要手动修改数据表。
 
 引擎提交已完成文件和回执时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
 

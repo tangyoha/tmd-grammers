@@ -22,29 +22,9 @@ fn delivery_error(error: ControlError) -> &'static str {
             "caption_too_long"
         }
         ControlError::Rpc(InvocationError::Rpc(r)) if r.is("MESSAGE_TOO_LONG") => "text_too_long",
-        ControlError::Rpc(InvocationError::Rpc(r))
-            if [
-                "CHAT_WRITE_FORBIDDEN",
-                "CHAT_FORWARDS_RESTRICTED",
-                "CHAT_ADMIN_REQUIRED",
-                "CHANNEL_PRIVATE",
-                "TOPIC_CLOSED",
-                "TOPIC_DELETED",
-                "MEDIA_INVALID",
-                "MESSAGE_EMPTY",
-                "ENTITY_BOUNDS_INVALID",
-                "CHAT_SEND_MEDIA_FORBIDDEN",
-                "USER_BANNED_IN_CHANNEL",
-                "CHAT_SEND_PHOTOS_FORBIDDEN",
-                "CHAT_SEND_VIDEOS_FORBIDDEN",
-                "CHAT_SEND_DOCS_FORBIDDEN",
-                "CHAT_SEND_PLAIN_FORBIDDEN",
-                "CHAT_SEND_AUDIOS_FORBIDDEN",
-                "CHAT_SEND_VOICES_FORBIDDEN",
-            ]
-            .iter()
-            .any(|name| r.is(name)) =>
-        {
+        // Telegram returns 400, 403 and 406 without running the request. See
+        // https://core.telegram.org/api/errors
+        ControlError::Rpc(InvocationError::Rpc(r)) if matches!(r.code, 400 | 403 | 406) => {
             "send_rejected"
         }
         _ => "send_unknown",
@@ -308,23 +288,18 @@ mod tests {
                 caused_by: None,
             }))
         };
-        assert_eq!(
-            delivery_error(error(400, "RANDOM_ID_DUPLICATE")),
-            "send_unknown"
-        );
-        assert_eq!(
-            delivery_error(error(403, "CHAT_WRITE_FORBIDDEN")),
-            "send_rejected"
-        );
-        assert_eq!(delivery_error(error(500, "SENSITIVE")), "send_unknown");
-        assert_eq!(
-            delivery_error(error(400, "MEDIA_CAPTION_TOO_LONG")),
-            "caption_too_long"
-        );
-        assert_eq!(
-            delivery_error(error(400, "MESSAGE_TOO_LONG")),
-            "text_too_long"
-        );
-        assert_eq!(delivery_error(error(420, "FLOOD_WAIT")), "flood_wait");
+        for (code, name, expected) in [
+            (400, "RANDOM_ID_DUPLICATE", "send_unknown"),
+            (500, "SENSITIVE", "send_unknown"),
+            (400, "SLOWMODE_MULTI_MSGS_DISABLED", "send_rejected"),
+            (403, "CHAT_WRITE_FORBIDDEN", "send_rejected"),
+            (406, "CHAT_RESTRICTED", "send_rejected"),
+            (400, "MEDIA_CAPTION_TOO_LONG", "caption_too_long"),
+            (400, "MESSAGE_TOO_LONG", "text_too_long"),
+            (401, "SESSION_REVOKED", "unauthorized"),
+            (420, "FLOOD_WAIT", "flood_wait"),
+        ] {
+            assert_eq!(delivery_error(error(code, name)), expected, "{name}");
+        }
     }
 }

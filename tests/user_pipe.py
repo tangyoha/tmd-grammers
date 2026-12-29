@@ -267,9 +267,7 @@ for line in sys.stdin.buffer:
         if mode.startswith("error_"):
             code = mode.removeprefix("error_")
             finish(code, started=code not in {
-                "send_not_sent", "send_cancelled", "channel_private", "wrong_message",
-                "invalid_queue_hash", "read_queue_hash", "rpc_bad_request", "random",
-                "missing_file",
+                "send_not_sent", "send_cancelled", "channel_private", "missing_file",
             })
             continue
         if mode == "scope" and log.read_text().splitlines().count("send") == 1:

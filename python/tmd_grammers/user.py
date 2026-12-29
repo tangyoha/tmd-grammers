@@ -45,6 +45,7 @@ _FATAL = frozenset(
     )
 )
 
+
 def checked_proxy(proxy):
     """Validate the structured route before handing it to a subprocess."""
     if proxy is None:
@@ -214,8 +215,6 @@ def _topic_page(data, ids, cursor):
 
 class UserClient:
     """Create in the application loop. Startup never asks for a second login."""
-
-    durable_publish_tickets = True
 
     def __init__(
         self,
@@ -879,17 +878,11 @@ class UserClient:
         cancelled=None,
         cleanup=False,
         retry=False,
-        attempt=None,
     ):
         """Stage without charging. Ambiguous sends require manual review.
 
         Uploads always keep their local files. The legacy cleanup=True option
         reports retained member IDs without requesting file deletion.
-
-        A task's synchronous attempt.stage(db, ticket) links its members to this
-        ticket. Returning True requires a journal.ticket_handler(db, ticket,
-        unknown_ids) for durable settlement, including recovery after restart.
-        attempt.settled(unknown_ids) runs only after that transaction commits.
         """
         source = str(decimal(peer(source)))
         target = str(decimal(peer(target)))
@@ -913,7 +906,7 @@ class UserClient:
         )
         async with self._writes:
             key, ids, duplicate = await publish(
-                self, journal, payload, source_topic, retry, attempt, cancelled, progress
+                self, journal, payload, source_topic, retry, cancelled, progress
             )
             retained = (
                 [m["message_id"] for m in payload["members"]]
