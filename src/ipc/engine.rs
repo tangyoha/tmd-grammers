@@ -9,6 +9,9 @@ impl Backend {
     pub fn new(req: &Request, pool: &FilePool, workers: usize) -> Result<Self> {
         pool.desktop_engine(workers, req.desktop_rate).map(Self)
     }
+    pub fn warm(&self, pool: &FilePool) {
+        pool.warm(&self.0);
+    }
     pub async fn open<'a, 'b>(&self, id: u64, source: &'a Source<'b>) -> Result<Reader<'a, 'b>> {
         let info = source.description().await.map_err(|e| e.stage())?;
         self.0

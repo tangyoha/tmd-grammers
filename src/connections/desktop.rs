@@ -8,7 +8,6 @@ use desktop_download as desktop;
 pub(super) struct AccessState {
     options: OnceCell<Vec<tl::enums::DcOption>>,
     epochs: Mutex<HashMap<i32, u64>>,
-    unconfirmed: Mutex<std::collections::HashSet<i32>>,
 }
 
 impl AccessState {
@@ -21,33 +20,28 @@ impl AccessState {
             .unwrap_or_default()
     }
 
-    fn check_import(&self, dc: i32) -> desktop::Result<()> {
-        if self.unconfirmed.lock().unwrap().contains(&dc) {
-            return Err(desktop::Error::Host("media_auth_uncertain"));
-        }
-        Ok(())
-    }
-
-    // Called with the per-DC lock held, after export and admission. A cancelled
-    // or unanswered import must not be repeated by the next waiting file.
-    pub(super) async fn track_import<T>(
-        &self,
-        dc: i32,
-        call: impl Future<Output = std::result::Result<T, InvocationError>>,
-    ) -> std::result::Result<T, InvocationError> {
-        self.unconfirmed.lock().unwrap().insert(dc);
-        let reply = call.await;
-        if reply.is_ok() || matches!(&reply, Err(InvocationError::Rpc(r)) if !r.is("TIMEOUT")) {
-            self.unconfirmed.lock().unwrap().remove(&dc);
-        }
-        reply
-    }
-
     pub(super) fn seed(&self, options: &[tl::enums::DcOption]) {
         if !options.is_empty() {
             let _ = self.options.set(options.to_vec());
         }
     }
+}
+
+/// Without a reply nobody knows whether an import was accepted. It only signs
+/// this login in to one more DC, so a fresh export may simply import it again.
+/// Telegram Desktop does the same for the next request that needs the DC.
+async fn import_again<F: Future<Output = Result<()>>>(mut import: impl FnMut() -> F) -> Result<()> {
+    for _ in 0..2 {
+        match import().await {
+            Err(
+                "network" | "rpc_timeout" | "dc_timeout" | "resolve_timeout" | "sender_dropped",
+            ) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            result => return result,
+        }
+    }
+    import().await
 }
 
 struct AccountGuard(Arc<Shared>);
@@ -87,6 +81,24 @@ impl FilePool {
         let total = state.pause_total;
         state.wait_streak.get_or_insert(total);
         Ok(engine)
+    }
+
+    /// Connect to every DC that this login has used, so that the first file
+    /// does not wait for a new connection and a key exchange.
+    pub fn warm(&self, engine: &desktop::Engine) {
+        let Some(options) = self.desktop.options.get() else {
+            return;
+        };
+        let mut dcs: Vec<i32> = {
+            let state = self.shared.state.lock().unwrap();
+            state.media_keys.keys().copied().collect()
+        };
+        dcs.extend(self.session.home_dc_id());
+        for dc in dcs {
+            if let Ok(key) = self.dc_key(dc) {
+                engine.warm(options, dc, key);
+            }
+        }
     }
 
     pub(crate) async fn desktop_config(&self) -> desktop::Result<Vec<tl::enums::DcOption>> {
@@ -129,24 +141,23 @@ impl FilePool {
         }
         // Only the first caller observing a stale generation may repair it.
         // Never hold a synchronous state lock across the two authorization RPCs.
-        self.desktop.check_import(dc)?;
         let mut version = self.desktop.epoch(dc);
         let mut key = self.remembered_key(dc).map_err(Error::Host)?;
         if key.is_none() || stale == Some(version) {
             if let Some(stale_key) = key {
                 self.reject_marker(dc, Sha256::digest(stale_key).into());
             }
-            self.import_into(dc).await.map_err(|reason| {
-                if let Err(fatal) = self.check_session() {
-                    return Error::Host(fatal);
-                }
-                match reason {
-                    "unauthorized" => Error::Unregistered,
-                    "network" | "rpc_timeout" | "dc_timeout" | "resolve_timeout"
-                    | "sender_dropped" => Error::Host("media_auth_uncertain"),
-                    _ => Error::Host(reason),
-                }
-            })?;
+            import_again(|| self.import_into(dc))
+                .await
+                .map_err(|reason| {
+                    if let Err(fatal) = self.check_session() {
+                        return Error::Host(fatal);
+                    }
+                    match reason {
+                        "unauthorized" => Error::Unregistered,
+                        _ => Error::Host(reason),
+                    }
+                })?;
             key = self.remembered_key(dc).map_err(Error::Host)?;
             if key.is_none() {
                 return Err(Error::Unregistered);
@@ -193,24 +204,17 @@ mod tests {
         assert_eq!(guard.status(), Err(desktop::Error::Host("flood_wait")));
     }
 
-    #[tokio::test]
-    async fn cancelled_import_is_not_repeated_by_another_file_on_the_same_dc() {
-        let state = AccessState::default();
-        {
-            let pending = state.track_import::<()>(3, std::future::pending());
-            tokio::pin!(pending);
-            assert!(futures_util::poll!(&mut pending).is_pending());
+    #[tokio::test(start_paused = true)]
+    async fn only_an_import_without_a_reply_is_made_again_and_at_most_twice() {
+        for (replies, expected) in [
+            (vec![Err("network"), Err("sender_dropped"), Ok(())], Ok(())),
+            (vec![Err("network"); 3], Err("network")),
+            (vec![Err("unauthorized")], Err("unauthorized")),
+        ] {
+            let mut left = replies.into_iter();
+            let result = import_again(|| std::future::ready(left.next().unwrap())).await;
+            assert_eq!((result, left.next()), (expected, None));
         }
-        assert_eq!(
-            state.check_import(3),
-            Err(desktop::Error::Host("media_auth_uncertain"))
-        );
-        assert_eq!(state.check_import(2), Ok(()));
-        state
-            .track_import(2, std::future::ready(Ok(())))
-            .await
-            .unwrap();
-        assert_eq!(state.check_import(2), Ok(()));
     }
 
     #[tokio::test]

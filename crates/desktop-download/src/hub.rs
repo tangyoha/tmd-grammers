@@ -30,6 +30,14 @@ struct Physical {
     index: usize,
     tag: [u8; 8],
 }
+impl Physical {
+    /// One link per media DC stays open. A new one can take seconds to get its
+    /// first answer. The fallback to a regular address is not a media DC, where
+    /// a second lasting connection of one login is not known to be safe.
+    fn resident(&self) -> bool {
+        self.index == 0 && matches!(self.zone, Zone::Media(_))
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Origin {
     dc: Zone,
@@ -105,7 +113,7 @@ impl State {
             }
             let keep = match id.zone {
                 Zone::Cdn(_) => s.idle.is_none_or(|t| t + IDLE > now),
-                zone => !reaped.contains(&zone),
+                zone => id.resident() || !reaped.contains(&zone),
             };
             if !keep {
                 expired += 1;
@@ -292,29 +300,7 @@ impl Lease {
             index: origin.slot.index,
             tag: plan.tag(),
         };
-        if state.sockets.get(&id).is_some_and(|s| s.link.stopped()) {
-            state.sockets.remove(&id);
-        }
-        let socket = state.sockets.entry(id).or_insert_with(|| {
-            let weak = Arc::downgrade(&self.hub);
-            let generation = self.hub.next();
-            let link = Link::open(
-                plan.clone(),
-                self.hub.net.clone(),
-                self.hub.keys.clone(),
-                move || {
-                    if let Some(h) = weak.upgrade() {
-                        h.timeout(id, generation);
-                    }
-                },
-            );
-            Socket {
-                link,
-                generation,
-                usage: HashMap::new(),
-                idle: None,
-            }
-        });
+        let socket = self.hub.socket(&mut state, id, plan);
         let reply = socket.link.submit(query)?;
         self.hub.net.first(&self.hub.net.stats.first_request_ms);
         self.link = Some((id, socket.generation, origin.slot));
@@ -381,6 +367,48 @@ impl Hub {
             Ok(())
         } else {
             Err(Error::Host("duplicate_job"))
+        }
+    }
+    fn socket<'a>(
+        self: &Arc<Self>,
+        state: &'a mut State,
+        id: Physical,
+        plan: &Plan,
+    ) -> &'a mut Socket {
+        if state.sockets.get(&id).is_some_and(|s| s.link.stopped()) {
+            state.sockets.remove(&id);
+        }
+        state.sockets.entry(id).or_insert_with(|| {
+            let weak = Arc::downgrade(self);
+            let generation = self.next();
+            let link = Link::open(
+                plan.clone(),
+                self.net.clone(),
+                self.keys.clone(),
+                id.resident(),
+                move || {
+                    if let Some(h) = weak.upgrade() {
+                        h.timeout(id, generation);
+                    }
+                },
+            );
+            Socket {
+                link,
+                generation,
+                usage: HashMap::new(),
+                idle: None,
+            }
+        })
+    }
+    /// Open the resident link of a media DC before any file needs it.
+    pub fn warm(self: &Arc<Self>, plan: &Plan) {
+        let id = Physical {
+            zone: plan.route.zone,
+            index: 0,
+            tag: plan.tag(),
+        };
+        if id.resident() {
+            self.socket(&mut self.state.lock().unwrap(), id, plan);
         }
     }
     pub fn next(&self) -> u64 {

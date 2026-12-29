@@ -189,6 +189,37 @@ async fn recover_aggregated_checkpoint_layouts_after_ack_and_validate_short_tail
     }
 }
 #[tokio::test]
+async fn a_warm_link_replaces_a_frozen_stream_before_a_file_needs_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (e, host) = local(listener.local_addr().unwrap());
+    e.warm(&host.config().await.unwrap(), 4, [3; 256]);
+    let mut frozen = Peer::accept(&listener, true).await;
+    // One ping opens the session, the next one asks after a silence.
+    frozen.pong().await;
+    let last = timeout(Duration::from_secs(2), frozen.pong())
+        .await
+        .expect("an idle link must keep asking");
+    // A changed VPN: the socket stays open, but nothing arrives any more.
+    let mut peer = timeout(Duration::from_secs(6), Peer::accept(&listener, true))
+        .await
+        .expect("an idle link must notice that its stream is dead");
+    peer.continue_after(last);
+    peer.pong().await;
+    assert_eq!(e.snapshot().file_requests, 0);
+    let file = e.open(&host, 1, 0, description(PART as u64)).await.unwrap();
+    let server = tokio::spawn(async move {
+        let read = peer.requests().await.unwrap().pop().unwrap();
+        peer.respond(read.id, vec![5; PART]).await;
+        peer
+    });
+    assert_eq!(file.read(0, PART).await.unwrap(), vec![5; PART]);
+    let _open = server.await.unwrap();
+    let s = e.snapshot();
+    assert_eq!((s.media_connections, s.idle_closes), (2, 1));
+    assert_eq!(s.receive_timeouts + s.part_retries, 0);
+}
+
+#[tokio::test]
 async fn aggregated_read_accepts_short_last_piece_only_at_eof() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (e, host) = local(listener.local_addr().unwrap());

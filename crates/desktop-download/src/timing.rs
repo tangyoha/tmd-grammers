@@ -5,6 +5,13 @@ use tokio::time::Instant;
 const LOW: Duration = Duration::from_secs(4);
 const HIGH: Duration = Duration::from_secs(64);
 const OLD: Duration = Duration::from_secs(192);
+/// An idle resident link asks for a sign of life after this much silence. A
+/// changed VPN leaves the old socket open but dead, without any error.
+pub(crate) const QUIET: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
 
 #[derive(Default)]
 pub(crate) struct Retry {
@@ -97,6 +104,10 @@ impl Watch {
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
+    }
+    /// Nothing is expected, so only a ping can tell whether the stream lives.
+    pub fn ping_at(&self) -> Option<Instant> {
+        self.deadline.is_none().then(|| self.last_read + QUIET)
     }
     pub fn expired(&mut self, now: Instant) -> bool {
         if self.deadline.is_none_or(|deadline| deadline > now) {

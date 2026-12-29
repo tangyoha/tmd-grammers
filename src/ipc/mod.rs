@@ -305,6 +305,7 @@ pub(super) async fn serve(
     let part_size = req.part_kib * 1024;
     let workers = req.workers;
     let backend = engine::Backend::new(req, user.pool, workers)?;
+    backend.warm(user.pool);
     let service = Service {
         backend,
         tickets: publish::Tickets::new(&req.workdir, user.id, &setup.binding, &setup.epoch)?,

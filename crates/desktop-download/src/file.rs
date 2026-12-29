@@ -128,6 +128,14 @@ impl<H: Host> Drop for File<'_, H> {
     }
 }
 impl Engine {
+    /// Connect to a DC before its first file, with an authorization that the
+    /// caller already holds. A failure is left for that file to report.
+    pub fn warm(&self, options: &[tl::enums::DcOption], dc: i32, key: [u8; 256]) {
+        if let Ok(route) = Route::choose(options, Zone::Media(dc), &self.hub.net) {
+            let trust = Trust::Account(Arc::new(AuthKey::from_bytes(key)));
+            self.hub.warm(&Plan { route, trust });
+        }
+    }
     async fn source<H: Host>(
         &self,
         host: &H,

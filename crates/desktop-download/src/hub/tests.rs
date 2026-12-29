@@ -146,6 +146,40 @@ async fn virtual_day_crosses_batches_pauses_and_reaps_without_leaking_permits() 
     );
 }
 #[tokio::test(start_paused = true)]
+async fn only_the_first_link_of_a_media_dc_outlives_an_idle_source() {
+    let e = engine();
+    let (media, regular) = (Zone::Media(4), Zone::Regular(4));
+    let mut peers = Vec::new();
+    for (zone, index) in [(media, 0), (media, 1), (regular, 0)] {
+        let (link, peer) = Link::held_replies();
+        peers.push(peer);
+        let (id, tag) = (e.hub.next(), [0; 8]);
+        let socket = Socket {
+            link,
+            generation: id,
+            usage: HashMap::new(),
+            idle: None,
+        };
+        let mut state = e.hub.state.lock().unwrap();
+        state.sockets.insert(Physical { zone, index, tag }, socket);
+    }
+    for zone in [media, regular] {
+        assert!(e.hub.grant(1, zone, 0, 0, true).await.unwrap().finish());
+    }
+    let open = || {
+        let state = e.hub.state.lock().unwrap();
+        let mut ids: Vec<_> = state.sockets.keys().map(|p| (p.zone, p.index)).collect();
+        ids.sort();
+        ids
+    };
+    yield_now().await;
+    assert_eq!(open().len(), 3);
+    advance(IDLE).await;
+    yield_now().await;
+    assert_eq!(open(), [(media, 0)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancelled_capacity_waiters_never_block_another_job() {
     let mut config = Config::new(1, None);
     config.max_requests = 1;

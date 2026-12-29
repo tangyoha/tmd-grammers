@@ -114,7 +114,7 @@ The default `schedule="priority"` allows up to four active files. Each data cent
 | `schedule="single"` | One file at a time, with the same adaptive scheduler. Select one mode per worker. |
 | `connections` | Up to 8 connections per media data center, or 1 on a regular route. Use `connections=2` to lower the ceiling. |
 | Request window | 128 KiB per part. Each connection starts at 4 parts and grows to 16. The account allows up to 128 outstanding parts. |
-| Resume and idle time | Resume records support 128, 256 and 512 KiB blocks. After 15 seconds idle, the worker closes download connections, keeps valid authorization and the session count, and resets the windows. |
+| Resume and idle time | Resume records support 128, 256 and 512 KiB blocks. The worker connects to the data centers the account has used at startup. After 15 seconds idle, it keeps one connection per media data center open and closes the rest, keeps valid authorization and the session count, and resets the windows. An open connection is checked every 10 seconds and replaced in the background, for example after a VPN change. |
 
 ### Progress and recovery
 

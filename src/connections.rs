@@ -463,10 +463,7 @@ impl FilePool {
             bytes: auth.bytes,
         };
         let result = self
-            .control_rpc_at(Some(dc), || async {
-                let rpc = self.main.invoke_in_dc(dc, &import);
-                self.desktop.track_import(dc, rpc).await
-            })
+            .control_rpc_at(Some(dc), || self.main.invoke_in_dc(dc, &import))
             .await
             .map_err(|e| e.stage("import_rpc_call_fail"))?;
         let tl::enums::auth::Authorization::Authorization(authorization) = result else {

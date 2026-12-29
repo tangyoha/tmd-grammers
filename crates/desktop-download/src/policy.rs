@@ -73,6 +73,13 @@ impl Error {
             Self::Host(e) => e,
         }
     }
+    /// The stream or its dial failed. The account and the key are not at fault.
+    pub(crate) fn lost(self) -> bool {
+        matches!(
+            self,
+            Self::Eof | Self::Io | Self::ConnectTimeout | Self::ReceiveTimeout
+        )
+    }
     pub(crate) fn transport(status: u32) -> Self {
         match status {
             404 => Self::KeyExpired,
