@@ -47,11 +47,11 @@
 3. 激活虚拟环境，运行以下命令。
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.1
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.3
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-确认 PyPI 已有 `0.7.1` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
+确认 PyPI 已有 `0.7.3` 后，可以省略 `--no-index --find-links=wheelhouse`。本项目只提供平台对应的 wheel。自行实现 IPC v2 的应用可单独使用 `tdl-rust-*.zip` 中的程序。
 
 ## 配置
 
@@ -134,15 +134,23 @@ if __name__ == "__main__":
 python -m tmd_grammers.reconcile sessions/user-v2.db
 ```
 
+自 0.7.2 起，SDK 和引擎要求 IPC v2 支持 `publish_ticket`。请与应用一起升级，备份时同时保留最新投递日志、下载回执和加密账号目录。单独恢复某一侧的旧快照可能破坏发送记录。
+
+绑定日志后、扫描任务前，执行一次 `await user.recover_tickets(journal)`，结算因崩溃或断线而没有收尾的发送。调用方无需另记发送状态，`journal.member_states()` 会给出每条消息是 `confirmed`、`review`、`ready` 还是 `rejected`。
+
+引擎在调用 Telegram 前写入即将发布的标记，回复前再保存结果。两次落盘之间崩溃，或引擎的记录丢失，发送结果就无法确定。**第一次出现未知结果就暂停该笔发送，等待人工核对**。重启或显式传入 `retry=True` 都不能绕过核对。相册回执不全时同样需要核对。尚未发出、限流，以及被 Telegram 以 400、403、406 拒绝的请求都没有送达，可以重试。随机号重复是例外，需要核对。
+
+只需处理带 `"review": true` 的行。`--confirmed` 按成员顺序登记核实过的目标消息 ID。`--verified-absent` 允许下一次 `retry=True` 沿用原随机号重新发送。带 `"active": true` 的行仍有票据，请先正常启动一次应用，由引擎给出结果。启动后仍是 `active`，说明引擎读不出自己的记录，请保留文件并跳过这条消息。不要手动修改数据表。
+
 引擎提交已完成文件和回执时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
 
 Linux 挂载不支持独占改名时，下载文件和回执可通过同目录硬链接独占创建。遇到冲突或链接数异常会停止提交。凭据存储不走此回退。
 
-无论媒体保存在几层子目录中，新生成的 `.sha256` 和 `.owner` 回执都集中在下载根目录的 `.tdl-meta/` 下。备份下载内容时请一并保留该目录。未完成的文件和续传断点仍保存在媒体所在目录。
+新下载只在下载根目录的 `.tdl-meta/` 下写入 `.sha256` 校验回执，已有的 `.owner` 文件原样保留。备份下载内容时请一并保留该目录。未完成的文件和续传断点仍保存在媒体所在目录。
 
 引擎优先读取集中存放的回执。只有对应回执不存在时才读取媒体旁的旧回执，旧回执不会自动迁移。集中回执损坏时，引擎会拒绝使用旧副本。旧版引擎无法读取集中目录。回退前请先停止程序，再按原名将对应回执放回各自的媒体目录。
 
-0.6.1 上传后清理要求已确认投递、SHA-256 一致、原文件身份凭证（`.owner`）匹配。缺凭证、换成同内容新文件或上传路径发生变化时均保留文件。旧版下载仍可凭原摘要校验复用。仅当其余载荷完全一致时，已确认上传才允许换路径复用回执。请保留账本。旧记录改名后无法匹配时，应先恢复原路径。
+上传后始终保留本地文件，包括完整确认成功的上传。旧参数 `cleanup=True` 仅在 `retained` 中返回保留的成员消息 ID。引擎拒绝旧的 `cleanup` 命令。上传前先校验文件，发布前再核对实际上传字节的长度和 SHA-256，不符时停止发布。仅当其余载荷完全一致时，已确认上传才允许换路径复用回执。请保留账本。旧记录改名后无法匹配时，应先恢复原路径。
 
 ### 论坛话题
 

@@ -24,13 +24,15 @@ CAPS = frozenset(
         "cancel",
         "status",
         "send",
-        "cleanup",
+        "publish_ticket",
     )
 )
 
 
 class UserError(DownloadError):
     """Only a fixed worker error code is safe to display."""
+
+    _broadcast = False
 
 
 class PipeLost(UserError):
@@ -129,6 +131,8 @@ class Connection:
         self.reader = None
         self.pending = {}
         self.serial = 0
+        self.publish_serial = 0
+        self._send_id = None
         self.lock = asyncio.Lock()
         self.broken = None
         self.closing = False
@@ -229,28 +233,36 @@ class Connection:
             self.broken = exc
             if self.proc and self.proc.stdin:
                 self.proc.stdin.close()
-            if self.proc and self.proc.returncode is None and not self.closing:
+            publishing = self._send_id in self.pending
+            if self.proc and self.proc.returncode is None and (publishing or not self.closing):
                 # The pump owns stdout until it exits. Close stdin first so
-                # the worker can drain writes and release the account lock.
-                self._reaper = asyncio.create_task(self._reap_failed())
+                # Rust has its 20s receipt window plus time to persist and exit.
+                self._reaper = asyncio.create_task(self._reap_failed(25 if publishing else 3))
         for future, _ in self.pending.values():
             if not future.done():
-                future.set_exception(type(exc)(*exc.args))
+                # A generation-wide error cannot prove the outcome of a send.
+                error = type(exc)(*exc.args)
+                error._broadcast = True
+                future.set_exception(error)
         self.pending.clear()
 
-    async def _reap_failed(self):
+    async def _reap_failed(self, timeout):
         if self.reader and not self.reader.done():
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
 
         async def discard():
             # Stop interpreting frames, but empty the pipe until the peer exits.
-            while await self.proc.stdout.read(65536):
+            try:
+                while await self.proc.stdout.read(65536):
+                    pass
+            except OSError:
+                # A failed output pipe does not mean the worker has exited.
                 pass
             await self.proc.wait()
 
         try:
-            await asyncio.wait_for(discard(), 3)
+            await asyncio.wait_for(discard(), timeout)
         except (OSError, RuntimeError, asyncio.TimeoutError):
             await reap(self.proc)
 
@@ -288,7 +300,7 @@ class Connection:
         except Exception:
             self._fail(UserError("protocol"))
 
-    async def submit(self, request, progress=None, before_write=None):
+    async def submit(self, request, progress=None, before_write=None, *, prepare=None):
         async with self.lock:
             priority = request["op"] in ("cancel", "shutdown")
             if not self.alive and not (
@@ -297,11 +309,22 @@ class Connection:
                 raise self.broken or PipeLost("closed")
             if len(self.pending) >= 16 and not priority:
                 raise UserError("busy")
-            self.serial += 1
-            number = self.serial
-            data = encode(
-                dict(v=VERSION, epoch=self.epoch, id=number, request=request), LIMIT
-            )
+            number = self.serial + 1
+
+            def encode_request(message):
+                return encode(
+                    dict(v=VERSION, epoch=self.epoch, id=number, request=message), LIMIT
+                )
+
+            # Dispatch preparation may commit a send intent. Do not yield from
+            # that point through write(), or keep a transaction open for drain().
+            if prepare is None:
+                data = encode_request(request)
+            else:
+                data = prepare(encode_request)
+                if data is None:
+                    return None
+            self.serial = number
             if before_write:
                 before_write()
             future = asyncio.get_running_loop().create_future()
@@ -309,6 +332,8 @@ class Connection:
             # been received. Retain it until the terminal event or pipe failure.
             future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             self.pending[number] = (future, progress)
+            if request["op"] == "send":
+                self._send_id = number
             try:
                 self.proc.stdin.write(data)
                 # Once write() succeeds we own a real request. Keep the lock

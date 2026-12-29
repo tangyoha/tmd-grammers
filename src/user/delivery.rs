@@ -91,6 +91,36 @@ pub struct Sent {
     pub ids: Vec<Option<i32>>,
 }
 
+/// The host must durably authorize the final, non-idempotent RPC. All reads,
+/// cooldowns and staging uploads run before this one-shot boundary.
+pub struct Publication<'a> {
+    persist: &'a dyn Fn() -> Result<()>,
+    started: std::cell::Cell<bool>,
+}
+
+impl<'a> Publication<'a> {
+    pub fn new(persist: &'a dyn Fn() -> Result<()>) -> Self {
+        Self {
+            persist,
+            started: false.into(),
+        }
+    }
+
+    pub fn started(&self) -> bool {
+        self.started.get()
+    }
+
+    /// Called only inside the control gate immediately before invocation.
+    pub fn arm(&self) -> Result<()> {
+        if self.started() {
+            return Err("invalid_publish_ticket");
+        }
+        (self.persist)()?;
+        self.started.set(true);
+        Ok(())
+    }
+}
+
 /// Preflight policy for the signed-in sender. Telegram can still reject a
 /// particular write. Message lengths count characters, entity ranges use UTF-16.
 #[derive(Clone, Copy, Serialize)]
@@ -255,10 +285,10 @@ fn check_source(
     Ok(media)
 }
 
-async fn verify_file(file: File, media: &Media, receipt: &str) -> Result<tokio::fs::File> {
+async fn verify_file(file: File, size: u64, receipt: &str) -> Result<tokio::fs::File> {
     use sha2::{Digest, Sha256};
     let mut input = tokio::fs::File::from_std(file);
-    if input.metadata().await.map_err(|_| "read_upload")?.len() != media.size {
+    if input.metadata().await.map_err(|_| "read_upload")?.len() != size {
         return Err("size_mismatch");
     }
     let mut buf = vec![0u8; 256 * 1024];
@@ -298,21 +328,21 @@ impl Account<'_> {
     pub async fn send(
         &self,
         job: &Send,
+        publication: &Publication<'_>,
         cancel: tokio::sync::oneshot::Receiver<()>,
         open: impl FnMut(&Member, &LocalFile) -> Result<File>,
         progress: impl FnMut(i32, u64, u64),
     ) -> Result<Sent> {
-        let started = std::cell::Cell::new(false);
         run_until_receipt(
-            &started,
+            &publication.started,
             cancel,
-            self.send_inner(job, &started, open, progress),
+            self.send_inner(job, publication, open, progress),
         )
         .await
         .map_err(|code| {
             // Only label a transient failure retryable while the final
             // messages.send/forward RPC was provably never invoked.
-            if !started.get()
+            if !publication.started()
                 && matches!(
                     code,
                     "network"
@@ -337,7 +367,7 @@ impl Account<'_> {
     async fn send_inner(
         &self,
         job: &Send,
-        started: &std::cell::Cell<bool>,
+        publication: &Publication<'_>,
         mut open: impl FnMut(&Member, &LocalFile) -> Result<File>,
         mut progress: impl FnMut(i32, u64, u64),
     ) -> Result<Sent> {
@@ -403,7 +433,7 @@ impl Account<'_> {
         }
         if job.mode == Mode::Forward {
             return self
-                .forward(job, &source, &dest, ids, randoms, started)
+                .forward(job, &source, &dest, ids, randoms, publication)
                 .await;
         }
         if job.mode == Mode::Upload {
@@ -419,14 +449,14 @@ impl Account<'_> {
                 }
                 .ok_or("no_media")?;
                 upload::validate_size(meta.size, self.me.chat.premium)?;
-                let reader = verify_file(file, &meta, &local.sha256).await?;
-                verified.push((reader, meta, raw));
+                let reader = verify_file(file, meta.size, &local.sha256).await?;
+                verified.push((reader, meta, raw, &local.sha256));
             }
-            for ((member, (mut reader, meta, raw)), item) in
+            for ((member, (mut reader, meta, raw, receipt)), item) in
                 job.members.iter().zip(verified).zip(&mut items)
             {
                 let uploaded = self
-                    .upload(&mut reader, &meta, raw, |done| {
+                    .upload(&mut reader, &meta, raw, receipt, |done| {
                         progress(member.message_id, done, meta.size)
                     })
                     .await?;
@@ -460,13 +490,31 @@ impl Account<'_> {
                 check_source(&fresh, &dest, m, &original.ok_or("no_message")?.raw, job)?;
             }
         }
-        self.publish(job, &dest, items, randoms, started).await
+        self.publish(job, &dest, items, randoms, publication).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_successful_persistence_barrier_arms_the_publication_once() {
+        let broken = Publication::new(&|| Err("publish_storage"));
+        assert_eq!(broken.arm(), Err("publish_storage"));
+        assert!(!broken.started());
+        let calls = std::cell::Cell::new(0);
+        let persist = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let gate = Publication::new(&persist);
+        assert!(!gate.started());
+        gate.arm().unwrap();
+        assert!(gate.started());
+        assert_eq!(gate.arm(), Err("invalid_publish_ticket"));
+        assert_eq!(calls.get(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancellation_stops_preflight_but_drains_an_inflight_send() {
         for (started, seconds, expected) in [

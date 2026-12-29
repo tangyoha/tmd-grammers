@@ -1,14 +1,17 @@
 """Offline delivery reconciliation. Never starts Telegram or retries a write."""
+
 import argparse
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+
 from .journal import Journal
 from .protocol import UserError
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("database", type=Path)
     parser.add_argument("--operation")
     group = parser.add_mutually_exclusive_group()
@@ -18,7 +21,7 @@ def main():
         action="store_true",
         help="Allow the next explicit run to retry after checking no member was sent",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not args.database.is_file() or bool(args.operation) != bool(
         args.verified_absent or args.confirmed
     ):
@@ -32,8 +35,16 @@ def main():
 
 
 def _run(args):
-    journal = Journal(args.database)
-    try:
+    # Opening a new Journal creates its tables. A mistyped path must never
+    # initialize a different application database.
+    uri = args.database.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        if db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('binding','deliveries','members')"
+        ).fetchone() != (3,):
+            raise UserError("invalid_journal")
+    with closing(Journal(args.database)) as journal:
         if args.operation:
             journal.reconcile(
                 args.operation,
@@ -42,8 +53,6 @@ def _run(args):
             )
         for item in journal.unresolved():
             print(json.dumps(item))
-    finally:
-        journal.close()
 
 
 if __name__ == "__main__":

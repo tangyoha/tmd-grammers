@@ -41,7 +41,7 @@ fn descend(parent: &File, component: &std::ffi::OsStr, create: bool) -> Result<F
         Err(_) => Err("unsafe_path"),
     }
 }
-pub(super) fn verify_dir(dir: &File, path: &Path) -> Result<()> {
+pub(in crate::ipc) fn verify_dir(dir: &File, path: &Path) -> Result<()> {
     let m = dir.metadata().map_err(|_| "unsafe_path")?;
     let target = path.symlink_metadata().map_err(|_| "unsafe_path")?;
     if !target.is_dir() || target.dev() != m.dev() || target.ino() != m.ino() {
