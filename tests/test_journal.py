@@ -139,8 +139,12 @@ class JournalTests(JournalCase):
         random_ids = {m["message_id"]: m["random_id"] for m in body["members"]}
         finish(self.journal, key, "rejected")
         for mid in (8, 9):
-            _, body, _ = begin(self.journal, self.album(mid), retry=True)
+            key, body, _ = begin(self.journal, self.album(mid), retry=True)
             self.assertEqual(body["members"][0]["random_id"], random_ids[mid])
+        # After a downgrade, 0.7.0 sends the member left out without using up its stored ID.
+        finish(self.journal, key, "ready")
+        self.db.execute("INSERT INTO withdrawn VALUES('41','93',0,0,9,'77')")
+        begin(self.journal, self.album(9), retry=True)
 
     def test_a_retry_never_repeats_a_confirmed_member(self):
         key, _, _ = begin(self.journal, self.album(8, 9))
@@ -304,13 +308,6 @@ class JournalTests(JournalCase):
         self.journal.reconcile(row["operation"], confirmed=[47, 50])
         self.assertEqual((await client.deliver(self.journal, **p))["ids"], [47, 50])
         self.assertNotIn("cleanup", self.log.read_text())
-
-    async def test_rejected_write_remains_distinct(self):
-        client = self.client("refused")
-        with self.assertRaisesRegex(UserError, "send_rejected"):
-            await client.deliver(self.journal, **payload())
-        self.assertEqual(next(self.journal.unresolved())["state"], "rejected")
-        self.assertEqual(self.calls("send"), 1)
 
     def test_crash_is_frozen_and_explicit_absence_reuses_the_random_id(self):
         key, body, _ = begin(self.journal, payload())

@@ -113,7 +113,7 @@ class Journal:
                     PRIMARY KEY(source,target,topic,reply,source_id));
                 CREATE TABLE IF NOT EXISTS publish_tickets(
                     ticket TEXT PRIMARY KEY,operation TEXT NOT NULL UNIQUE REFERENCES deliveries(operation),
-                    phase TEXT NOT NULL CHECK(phase IN ('staging','linked')));
+                    phase TEXT NOT NULL CHECK(phase IN ('staging','linked')),updated INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS publish_acks(
                     ticket TEXT PRIMARY KEY,operation TEXT NOT NULL);
             """
@@ -216,7 +216,7 @@ class Journal:
         }
         for key in operations:
             self.db.executemany(
-                "INSERT INTO withdrawn VALUES(?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO withdrawn VALUES(?,?,?,?,?,?)",
                 ((*_place(payload), mid, rid) for mid, rid, _ in self._members(key)),
             )
             self.db.execute("DELETE FROM members WHERE operation=?", (key,))

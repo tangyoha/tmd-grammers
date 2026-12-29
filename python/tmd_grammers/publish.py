@@ -48,19 +48,25 @@ def _settle(journal, ticket, key, record):
     """Commit the outcome and the ACK obligation exactly once."""
     db = journal.db
     with journal.transaction():
-        row = db.execute("SELECT phase FROM publish_tickets WHERE ticket=?", (ticket,)).fetchone()
+        row = db.execute(
+            "SELECT t.phase,t.updated=d.updated FROM publish_tickets t "
+            "JOIN deliveries d USING(operation) WHERE t.ticket=?",
+            (ticket,),
+        ).fetchone()
         if not row:
             raise UserError("send_review")
-        code = _validate(record, ticket, key, row[0])
+        phase, current = row
+        code = _validate(record, ticket, key, phase)
         count = len(journal._members(key))
         ids = record.get("ids")
         if not _valid_ids(ids, count):
             ids = [None] * count
         # A lost record cannot show whether a dispatched send ran.
-        started = record["started"] or (record["state"] == "absent" and row[0] == "linked")
+        started = record["started"] or (record["state"] == "absent" and phase == "linked")
         if None not in ids:
             state = "confirmed"
-        elif started and code not in _REJECTED and code != "flood_wait":
+        elif not current or (started and code not in _REJECTED and code != "flood_wait"):
+            # Not current: after a downgrade, 0.7.0 may have sent this message again.
             state = "unknown"
         else:
             state = "ready" if code is None or code in _RETRY else "rejected"
@@ -153,7 +159,10 @@ async def publish(client, journal, payload, source_topic, retry, cancelled, prog
             connection.publish_serial += 1
             ticket = connection.epoch + format(connection.publish_serial, "032x")
             frame = encode({"op": "send_prepare", "args": {"ticket": ticket, "job": job}})
-            journal.db.execute("INSERT INTO publish_tickets VALUES(?,?,'staging')", (ticket, key))
+            journal.db.execute(
+                "INSERT INTO publish_tickets SELECT ?,operation,'staging',updated FROM deliveries WHERE operation=?",
+                (ticket, key),
+            )
         staged = True
         return frame
 

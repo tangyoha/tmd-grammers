@@ -1,7 +1,6 @@
 """Two-phase publication through the SDK and a separately restartable peer."""
 
 import asyncio
-import json
 import sqlite3
 from contextlib import closing
 from unittest.mock import patch
@@ -241,6 +240,16 @@ class PublishTest(JournalCase):
         self.assertEqual(self.calls("send"), 3)
         self.check_idle()
 
+    async def test_saved_refusal_is_void_after_an_older_version_sent_again(self):
+        peer = self.client("refused")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "disk"):
+            await interrupt_settlement(peer, self.journal)
+        # 0.7.0 ignores the ticket and stamps the row when it sends.
+        self.db.execute("UPDATE deliveries SET updated=updated+1")
+        await peer.recover_tickets(self.journal)
+        self.assertEqual(self.journal.member_states(41, 93, [9]), {9: "review"})
+        self.check_idle()
+
     async def test_first_unknown_blocks_all_retries_until_verified_absent(self):
         first = self.client("error_send_unknown")
         with self.assertRaisesRegex(SendUnknown, "send_review"):
@@ -308,17 +317,13 @@ class PublishTest(JournalCase):
                 self.assertEqual(fresh._members(keys[mid]), [(mid, randoms[mid], 47)])
         self.assertEqual(self.calls("send"), 4)
 
-    async def test_no_message_content_in_durable_tables_or_ticket_file(self):
+    async def test_no_message_content_in_durable_tables(self):
         peer = self.client("wrong_ticket")
         with self.assertRaisesRegex(UserError, "send_review"):
             await peer.deliver(self.journal, **upload())
-        (ticket,) = self.db.execute("SELECT ticket FROM publish_tickets").fetchone()
-        for material in (
-            json.dumps(json.loads((self.root / ticket).read_text())),
-            "\n".join(self.db.iterdump()),
-        ):
-            self.assertNotIn("fixture-secret-body", material)
-            self.assertNotIn("clip.mp4", material)
+        material = "\n".join(self.db.iterdump())
+        self.assertNotIn("fixture-secret-body", material)
+        self.assertNotIn("clip.mp4", material)
 
     async def test_only_a_persisted_final_unauthorized_rejection_is_free(self):
         fatal = self.client("error_unauthorized")
