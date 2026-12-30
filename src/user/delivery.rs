@@ -3,7 +3,7 @@
 mod entities;
 mod rpc;
 mod upload;
-use super::{Account, Dialog, Entity, Media, canonical};
+use super::{Account, Dialog, Entity, Media, attachment, canonical};
 use crate::Result;
 use grammers_client::{
     media::Media as TgMedia,
@@ -250,7 +250,8 @@ fn check_source(
     if m.grouped_id.map(|i| i.to_string()) != member.group_id || m.edit_date != member.edit_date {
         return Err("source_changed");
     }
-    let media = m.media.as_ref().and_then(Media::from_tl);
+    let file = attachment(raw);
+    let media = file.as_deref().and_then(Media::from_tl);
     if media.as_ref().map(|m| &m.id) != member.media_id.as_ref()
         || media.as_ref().map(|m| m.size) != member.size
     {
@@ -260,7 +261,7 @@ fn check_source(
         if !dest.permissions.media.contains(&meta.kind) {
             return Err("media_forbidden");
         }
-        let ephemeral = match m.media.as_ref() {
+        let ephemeral = match file.as_deref() {
             Some(e::MessageMedia::Photo(x)) => x.ttl_seconds.is_some(),
             Some(e::MessageMedia::Document(x)) => x.ttl_seconds.is_some(),
             _ => true,
@@ -270,7 +271,7 @@ fn check_source(
         }
     } else {
         if !matches!(
-            m.media,
+            file.as_deref(),
             None | Some(e::MessageMedia::Empty | e::MessageMedia::WebPage(_))
         ) {
             return Err("unsupported_media");
@@ -395,9 +396,7 @@ impl Account<'_> {
             return Err("write_forbidden");
         }
         let ids = job.members.iter().map(|m| m.message_id).collect::<Vec<_>>();
-        let originals = self
-            .read(|| self.client.get_messages_by_id(source.reference, &ids))
-            .await?;
+        let originals = self.by_id(source.reference, &ids).await?;
         if originals.len() != ids.len() {
             return Err("wrong_message");
         }
@@ -416,9 +415,8 @@ impl Account<'_> {
             let entities = self.entities(&member.entities).await?;
             let media = if job.mode == Mode::Copy && info.is_some() {
                 Some(
-                    original
-                        .media()
-                        .and_then(|m| m.to_raw_input_media())
+                    attachment(&original.raw)
+                        .and_then(|m| TgMedia::from_raw(m.into_owned())?.to_raw_input_media())
                         .ok_or("unsupported_media")?,
                 )
             } else {
@@ -442,12 +440,9 @@ impl Account<'_> {
                 let original = original.as_ref().ok_or("no_message")?;
                 let local = member.file.as_ref().ok_or("missing_file")?;
                 let file = open(member, local)?;
-                let raw = original.media().ok_or("no_media")?;
-                let meta = match &original.raw {
-                    e::Message::Message(m) => m.media.as_ref().and_then(Media::from_tl),
-                    _ => None,
-                }
-                .ok_or("no_media")?;
+                let media = attachment(&original.raw).ok_or("no_media")?;
+                let meta = Media::from_tl(&media).ok_or("no_media")?;
+                let raw = TgMedia::from_raw(media.into_owned()).ok_or("no_media")?;
                 upload::validate_size(meta.size, self.me.chat.premium)?;
                 let reader = verify_file(file, meta.size, &local.sha256).await?;
                 verified.push((reader, meta, raw, &local.sha256));
@@ -480,9 +475,7 @@ impl Account<'_> {
             if let Some(scope) = &job.source_scope {
                 scope.check_forum(fresh.chat.forum)?;
             }
-            let current = self
-                .read(|| self.client.get_messages_by_id(fresh.reference, &ids))
-                .await?;
+            let current = self.by_id(fresh.reference, &ids).await?;
             if current.len() != ids.len() {
                 return Err("wrong_message");
             }
