@@ -5,6 +5,7 @@ mod dto;
 mod history;
 mod topics;
 use crate::{Result, connections::FilePool, telegram::metadata_rpc};
+pub(crate) use dto::attachment;
 pub use dto::{Entity, Media, Message};
 use grammers_client::{
     Client, InvocationError,

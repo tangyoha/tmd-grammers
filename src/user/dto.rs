@@ -2,10 +2,13 @@
 //! TL objects, access hashes, temporary file references or phone numbers.
 use super::{Chat, canonical, signed};
 use crate::Result;
-use grammers_client::{media::Photo, tl::enums as e};
+use grammers_client::{
+    media::Photo,
+    tl::{enums as e, types as t},
+};
 use grammers_session::types::PeerId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -214,6 +217,50 @@ impl Media {
     }
 }
 
+/// The one file a message stands for. Rich text lists its files apart from
+/// `media`: take the first video, audio or document, or else the first photo.
+pub(crate) fn attachment(raw: &e::Message) -> Option<Cow<'_, e::MessageMedia>> {
+    let e::Message::Message(m) = raw else {
+        return None;
+    };
+    if let Some(media) = &m.media {
+        return Some(Cow::Borrowed(media));
+    }
+    let e::RichMessage::Message(rich) = m.rich_message.as_ref()?;
+    let documents = rich.documents.iter().map(|document| {
+        e::MessageMedia::Document(t::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: false,
+            round: false,
+            voice: false,
+            document: Some(document.clone()),
+            alt_documents: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        })
+    });
+    let photos = rich.photos.iter().map(|photo| {
+        e::MessageMedia::Photo(t::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(photo.clone()),
+            ttl_seconds: None,
+            video: None,
+        })
+    });
+    documents
+        .chain(photos)
+        .filter_map(|media| Some((Media::from_tl(&media)?.kind, media)))
+        .min_by_key(|(kind, _)| match *kind {
+            "animation" | "sticker" => 2,
+            "photo" => 1,
+            _ => 0,
+        })
+        .map(|(_, media)| Cow::Owned(media))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Message {
     pub id: i32,
@@ -232,6 +279,8 @@ pub struct Message {
     pub group_id: Option<String>,
     pub protected: bool,
     pub media: Option<Media>,
+    /// Files of a rich message beyond `media`. They are not downloaded.
+    pub more_files: usize,
 }
 
 pub(super) fn senders(users: &[e::User]) -> HashMap<i64, String> {
@@ -338,6 +387,7 @@ impl Message {
             group_id: None,
             protected: chat.protected,
             media: None,
+            more_files: 0,
         };
         if let e::Message::Message(m) = raw {
             result.text = m.message.clone();
@@ -354,13 +404,18 @@ impl Message {
                 let bounds = Entity::bounds(&result.text);
                 result.entities.retain(|entity| entity.valid(&bounds));
             }
-            if let Some(raw) = m.media.as_ref() {
+            if let Some(raw) = attachment(raw).as_deref() {
                 result.media = Media::from_tl(raw);
                 result.unsupported = result
                     .media
                     .as_ref()
                     .is_none_or(|m| matches!(m.kind, "animation" | "sticker"))
                     && !matches!(raw, e::MessageMedia::Empty | e::MessageMedia::WebPage(_));
+            }
+            if let (Some(_), None, Some(e::RichMessage::Message(rich))) =
+                (&result.media, &m.media, &m.rich_message)
+            {
+                result.more_files = rich.documents.len() + rich.photos.len() - 1;
             }
         }
         Ok(Some(result))
@@ -508,6 +563,81 @@ mod tests {
         }
         let ordinary = convert(&raw);
         assert!(ordinary.service && !ordinary.topic_created);
+    }
+
+    #[test]
+    fn a_rich_message_stands_for_its_main_file() {
+        use grammers_client::tl::Deserializable;
+        let document = |id, attributes| {
+            e::Document::Document(t::Document {
+                id,
+                access_hash: 1,
+                file_reference: vec![7],
+                date: 0,
+                mime_type: "video/mp4".into(),
+                size: 9,
+                thumbs: None,
+                video_thumbs: None,
+                dc_id: 2,
+                attributes,
+            })
+        };
+        let animation = document(5, vec![e::DocumentAttribute::Animated]);
+        let video = document(6, vec![]);
+        let photo = e::Photo::Photo(t::Photo {
+            has_stickers: false,
+            id: 7,
+            access_hash: 1,
+            file_reference: vec![7],
+            date: 0,
+            sizes: vec![e::PhotoSize::Size(t::PhotoSize {
+                r#type: "y".into(),
+                w: 4,
+                h: 3,
+                size: 8,
+            })],
+            video_sizes: None,
+            dc_id: 2,
+        });
+        // Minimal bare TL message: flags, flags2, id, peer, date, empty text.
+        let mut bytes = vec![0; 8];
+        bytes.extend(8_i32.to_le_bytes());
+        bytes.extend(grammers_client::tl::Serializable::to_bytes(&channel(12345)));
+        bytes.extend([0; 8]);
+        let mut raw = t::Message::from_bytes(&bytes).unwrap();
+        for (documents, photos, main) in [
+            (
+                vec![animation.clone(), video],
+                vec![photo.clone()],
+                "document:6",
+            ),
+            (vec![animation], vec![photo], "photo:7"),
+        ] {
+            let files = documents.len() + photos.len();
+            raw.rich_message = Some(e::RichMessage::Message(t::RichMessage {
+                rtl: false,
+                part: false,
+                blocks: vec![],
+                photos,
+                documents,
+            }));
+            let chat = Chat {
+                id: "-1000000012345".into(),
+                kind: "channel",
+                title: None,
+                username: None,
+                protected: false,
+                forum: false,
+                premium: false,
+                linked_id: None,
+            };
+            let raw = e::Message::Message(raw.clone());
+            let dto = Message::from_raw(&raw, &chat, 99, &HashMap::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(dto.media.unwrap().id, main);
+            assert_eq!((dto.more_files, dto.unsupported), (files - 1, false));
+        }
     }
 
     #[test]

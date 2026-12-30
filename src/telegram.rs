@@ -3,6 +3,7 @@ mod desktop;
 use crate::{
     Result, classify,
     connections::{ControlError, FilePool},
+    user::attachment,
 };
 use grammers_client::{
     Client, InvocationError,
@@ -124,7 +125,9 @@ async fn resolve(
     if message.id() != message_id || message.peer_id() != peer.id {
         return Err("wrong_message");
     }
-    let media = message.media().ok_or("no_media")?;
+    let media = attachment(&message.raw)
+        .and_then(|media| Media::from_raw(media.into_owned()))
+        .ok_or("no_media")?;
     let size = media.size().filter(|n| *n > 0).ok_or("unknown_size")? as u64;
     let id = match &media {
         Media::Photo(p) => format!("photo:{}", p.id()),
