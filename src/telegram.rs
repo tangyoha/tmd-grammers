@@ -105,6 +105,56 @@ where
     }
 }
 
+/// Telegram may send only the start of a long rich message. Its file can be in
+/// the missing part, so read the whole message before choosing one.
+pub(crate) async fn complete(
+    client: &Client,
+    pool: &FilePool,
+    peer: PeerRef,
+    raw: &mut tl::enums::Message,
+) -> Result<()> {
+    use tl::enums::{Message, RichMessage};
+    let id = match &*raw {
+        Message::Message(m) => match &m.rich_message {
+            Some(RichMessage::Message(rich)) if rich.part => m.id,
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let request = tl::functions::messages::GetRichMessage {
+        peer: peer.into(),
+        id,
+    };
+    let answer = metadata_rpc(
+        pool,
+        "message_rpc_call_fail",
+        || client.invoke(&request),
+        sleep,
+    )
+    .await;
+    if let Some(whole) = whole(id, answer)? {
+        *raw = whole;
+    }
+    Ok(())
+}
+
+/// None keeps the start of the message: one post that Telegram refuses to send
+/// in full must not stop the history page it is on.
+fn whole(
+    id: i32,
+    answer: Result<tl::enums::messages::Messages>,
+) -> Result<Option<tl::enums::Message>> {
+    use tl::enums::messages::Messages::*;
+    let messages = match answer {
+        Ok(Messages(x)) => x.messages,
+        Ok(Slice(x)) => x.messages,
+        Ok(ChannelMessages(x)) => x.messages,
+        Ok(NotModified(_)) | Err("message_id_invalid" | "rpc_bad_request") => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(messages.into_iter().find(|message| message.id() == id))
+}
+
 async fn resolve(
     client: &Client,
     pool: &FilePool,
@@ -112,7 +162,7 @@ async fn resolve(
     message_id: i32,
 ) -> Result<(String, u64, Reference)> {
     let ids = [message_id];
-    let message = metadata_rpc(
+    let mut message = metadata_rpc(
         pool,
         "message_rpc_call_fail",
         || client.get_messages_by_id(peer, &ids),
@@ -122,6 +172,7 @@ async fn resolve(
     .pop()
     .flatten()
     .ok_or("no_message")?;
+    complete(client, pool, peer, &mut message.raw).await?;
     if message.id() != message_id || message.peer_id() != peer.id {
         return Err("wrong_message");
     }
@@ -271,6 +322,24 @@ mod tests {
     use super::*;
     use std::{cell::Cell, future::ready};
     use tokio::time::Instant;
+
+    #[test]
+    fn a_long_message_that_cannot_be_read_in_full_keeps_its_start() {
+        let answer = |id| {
+            Ok(tl::types::messages::Messages {
+                messages: vec![tl::types::MessageEmpty { id, peer_id: None }.into()],
+                topics: vec![],
+                chats: vec![],
+                users: vec![],
+            }
+            .into())
+        };
+        assert_eq!(whole(8, answer(8)).unwrap().unwrap().id(), 8);
+        for refused in [answer(9), Err("message_id_invalid"), Err("rpc_bad_request")] {
+            assert!(whole(8, refused).unwrap().is_none());
+        }
+        assert_eq!(whole(8, Err("network")).unwrap_err(), "network");
+    }
 
     fn offline_pool() -> (Client, FilePool) {
         use grammers_session::{SessionData, storages::MemorySession};

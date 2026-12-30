@@ -396,9 +396,7 @@ impl Account<'_> {
             return Err("write_forbidden");
         }
         let ids = job.members.iter().map(|m| m.message_id).collect::<Vec<_>>();
-        let originals = self
-            .read(|| self.client.get_messages_by_id(source.reference, &ids))
-            .await?;
+        let originals = self.by_id(source.reference, &ids).await?;
         if originals.len() != ids.len() {
             return Err("wrong_message");
         }
@@ -477,9 +475,7 @@ impl Account<'_> {
             if let Some(scope) = &job.source_scope {
                 scope.check_forum(fresh.chat.forum)?;
             }
-            let current = self
-                .read(|| self.client.get_messages_by_id(fresh.reference, &ids))
-                .await?;
+            let current = self.by_id(fresh.reference, &ids).await?;
             if current.len() != ids.len() {
                 return Err("wrong_message");
             }

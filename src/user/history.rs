@@ -1,5 +1,5 @@
 use super::{Account, Dialog, Message, dto::senders, signed};
-use crate::Result;
+use crate::{Result, telegram::complete};
 use grammers_client::tl::{enums as e, functions::messages as rpc};
 use grammers_session::types::PeerId;
 use serde::{Deserialize, Serialize};
@@ -104,9 +104,7 @@ impl Account<'_> {
         {
             return Err("invalid_message_ids");
         }
-        let values = self
-            .read(|| self.client.get_messages_by_id(peer.reference, ids))
-            .await?;
+        let values = self.by_id(peer.reference, ids).await?;
         if values.len() != ids.len() {
             return Err("wrong_message");
         }
@@ -147,7 +145,7 @@ impl Account<'_> {
             hash: 0,
         };
         let mut items = self
-            .rows(&d, request)
+            .rows(&d, request, false)
             .await?
             .into_iter()
             .filter_map(|(_, item)| item)
@@ -190,13 +188,14 @@ impl Account<'_> {
             min_id: if h.ascending { h.cursor.max(1) - 1 } else { 0 },
             hash: 0,
         };
-        h.page(self.rows(&d, request).await?, PAGE_BYTES)
+        h.page(self.rows(&d, request, true).await?, PAGE_BYTES)
     }
 
     async fn rows(
         &self,
         d: &Dialog,
         request: rpc::GetHistory,
+        whole: bool,
     ) -> Result<Vec<(i32, Option<Message>)>> {
         let answer = self.read(|| self.client.invoke(&request)).await?;
         use e::messages::Messages::*;
@@ -208,7 +207,10 @@ impl Account<'_> {
         };
         let names = senders(&users);
         let mut rows = Vec::with_capacity(messages.len());
-        for raw in messages.drain(..) {
+        for mut raw in messages.drain(..) {
+            if whole {
+                complete(self.client, self.pool, d.reference, &mut raw).await?;
+            }
             let id = raw.id();
             rows.push((id, Message::from_raw(&raw, &d.chat, self.id, &names)?));
         }

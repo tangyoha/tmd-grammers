@@ -4,11 +4,16 @@ pub mod delivery;
 mod dto;
 mod history;
 mod topics;
-use crate::{Result, connections::FilePool, telegram::metadata_rpc};
+use crate::{
+    Result,
+    connections::FilePool,
+    telegram::{complete, metadata_rpc},
+};
 pub(crate) use dto::attachment;
 pub use dto::{Entity, Media, Message};
 use grammers_client::{
     Client, InvocationError,
+    message::Message as TgMessage,
     peer::{Peer, User},
     tl::{enums as e, functions as f},
 };
@@ -132,6 +137,16 @@ impl<'a> Account<'a> {
         F: Future<Output = std::result::Result<T, InvocationError>>,
     {
         metadata_rpc(self.pool, "query_failed", call, sleep).await
+    }
+
+    async fn by_id(&self, peer: PeerRef, ids: &[i32]) -> Result<Vec<Option<TgMessage>>> {
+        let mut found = self
+            .read(|| self.client.get_messages_by_id(peer, ids))
+            .await?;
+        for message in found.iter_mut().flatten() {
+            complete(self.client, self.pool, peer, &mut message.raw).await?;
+        }
+        Ok(found)
     }
 
     async fn dialog(peer: &Peer) -> Result<Dialog> {
