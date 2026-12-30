@@ -125,13 +125,7 @@ pub(crate) async fn complete(
         peer: peer.into(),
         id,
     };
-    let answer = metadata_rpc(
-        pool,
-        "message_rpc_call_fail",
-        || client.invoke(&request),
-        sleep,
-    )
-    .await;
+    let answer = metadata_rpc(pool, "query_failed", || client.invoke(&request), sleep).await;
     if let Some(whole) = whole(id, answer)? {
         *raw = whole;
     }
@@ -152,7 +146,9 @@ fn whole(
         Ok(NotModified(_)) | Err("message_id_invalid" | "rpc_bad_request") => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(messages.into_iter().find(|message| message.id() == id))
+    Ok(messages
+        .into_iter()
+        .find(|message| matches!(message, tl::enums::Message::Message(m) if m.id == id)))
 }
 
 async fn resolve(
@@ -325,17 +321,34 @@ mod tests {
 
     #[test]
     fn a_long_message_that_cannot_be_read_in_full_keeps_its_start() {
-        let answer = |id| {
+        use tl::{Deserializable, Serializable};
+        let message = |id: i32| {
+            // Minimal bare TL message: flags, flags2, id, peer, date, empty text.
+            let peer = tl::enums::Peer::User(tl::types::PeerUser { user_id: 1 });
+            let bytes = [&[0; 8], &id.to_le_bytes()[..], &peer.to_bytes(), &[0; 8]].concat();
+            tl::types::Message::from_bytes(&bytes).unwrap().into()
+        };
+        let answer = |message| {
             Ok(tl::types::messages::Messages {
-                messages: vec![tl::types::MessageEmpty { id, peer_id: None }.into()],
+                messages: vec![message],
                 topics: vec![],
                 chats: vec![],
                 users: vec![],
             }
             .into())
         };
-        assert_eq!(whole(8, answer(8)).unwrap().unwrap().id(), 8);
-        for refused in [answer(9), Err("message_id_invalid"), Err("rpc_bad_request")] {
+        let empty = tl::types::MessageEmpty {
+            id: 8,
+            peer_id: None,
+        };
+        let found = whole(8, answer(message(8))).unwrap();
+        assert_eq!(found.unwrap().id(), 8);
+        for refused in [
+            answer(message(9)),
+            answer(empty.into()),
+            Err("message_id_invalid"),
+            Err("rpc_bad_request"),
+        ] {
             assert!(whole(8, refused).unwrap().is_none());
         }
         assert_eq!(whole(8, Err("network")).unwrap_err(), "network");
