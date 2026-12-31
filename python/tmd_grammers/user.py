@@ -646,7 +646,7 @@ class UserClient:
             await fetch(unique[start : start + 32])
         return [result[i] for i in ids]
 
-    async def history(self, chat, *, cursor=0, end=0, ascending=True, limit=0, observe=None):
+    async def history(self, chat, *, cursor=0, end=0, ascending=True, limit=0, topic=None, observe=None):
         """The ascending cursor and end are inclusive. Descending cursor is exclusive.
 
         observe(rows, next_cursor) receives every verified page before its first
@@ -657,15 +657,16 @@ class UserClient:
             or type(ascending) is not bool
         ):
             raise ValueError("invalid_range")
+        if topic is not None:
+            _positive(topic)
         remaining = limit or 2**31 - 1
         key = peer(chat)
         while remaining:
             count = min(32, remaining)
-            page = await self._query(
-                "history",
-                peer=key,
-                page=dict(cursor=cursor, end=end, ascending=ascending, limit=count),
-            )
+            request = dict(cursor=cursor, end=end, ascending=ascending, limit=count)
+            if topic is not None:
+                request["topic"] = topic
+            page = await self._query("history", peer=key, page=request)
             if (
                 not isinstance(page, dict)
                 or not isinstance(page.get("items"), list)

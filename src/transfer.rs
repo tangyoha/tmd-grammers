@@ -12,7 +12,7 @@ pub use unix::{publish_unix, replace_unix, unlink_unix};
 mod publish;
 use futures_util::{StreamExt, stream};
 #[cfg(windows)]
-pub use publish::{rename as publish_open, unlink_open};
+pub use publish::unlink_open;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,

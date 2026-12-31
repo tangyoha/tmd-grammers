@@ -47,11 +47,11 @@ Use CPython **3.11–3.15** in a virtual environment. Choose the wheel for your 
 3. Activate your virtual environment and run the following commands.
 
 ```console
-python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.4
+python -m pip install --only-binary=:all: --no-index --find-links=wheelhouse tmd-grammers==0.7.5
 python -c "from importlib.metadata import version; print(version('tmd-grammers'))"
 ```
 
-Once `0.7.4` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
+Once `0.7.5` is available on PyPI, you can omit `--no-index --find-links=wheelhouse`. We ship platform wheels only. The standalone `tdl-rust-*.zip` archives are for applications that implement IPC v2 themselves.
 
 ## Configuration
 
@@ -73,8 +73,8 @@ If the profile already has credentials, start the downloader directly. The login
 
 | System | Default profile | Files to keep |
 | --- | --- | --- |
-| Windows | `%USERPROFILE%\.telegram_media_downloader\default` | `grammers.dpapi`, protected by the current Windows account |
-| Linux and macOS | `$HOME/.telegram_media_downloader/default` | `grammers.vault` and its matching `profile.key` |
+| Windows | `%USERPROFILE%\.telegram_media_downloader\default` | `grammers.dpapi`, protected by the current Windows account, and `receipts.db` |
+| Linux and macOS | `$HOME/.telegram_media_downloader/default` | `grammers.vault`, its matching `profile.key`, and `receipts.db` |
 
 - On Linux and macOS, use absolute paths in `TMD_PROFILE_DIR` and `TMD_KEY_FILE` to store the key separately. Keep directories private (`0700`) and files owner-only (`0600`). Back up the vault and key separately. If the key is missing, restore the original before starting.
 - Sign in separately when changing operating systems or Windows users. Never run two clients on copies of the same authorization.
@@ -142,13 +142,11 @@ The worker saves an armed record immediately before calling Telegram and persist
 
 Only rows with `"review": true` need a decision. `--confirmed` records verified destination message IDs in member order. `--verified-absent` lets the next `retry=True` send the message again under its first random ID. Rows with `"active": true` still have a ticket: start the application once so that the worker can report the outcome. If the row stays active, the worker cannot read its record. Keep both files and skip that message. Never edit the tables by hand.
 
-The worker commits completed files and receipts without overwriting existing targets. It uses open handles on [Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info), `renameat2(RENAME_NOREPLACE)` on Linux and `renameatx_np(RENAME_EXCL)` on macOS. A path outside the download root, a file conflict or an unsupported filesystem stops the operation and preserves recovery state.
+The worker commits completed files without overwriting existing targets. It uses open handles on [Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info), `renameat2(RENAME_NOREPLACE)` on Linux and `renameatx_np(RENAME_EXCL)` on macOS. A path outside the download root, a file conflict or an unsupported filesystem stops the operation and preserves recovery state.
 
-On Linux, if exclusive rename is unsupported, download destinations and receipts may use exclusive hard-link creation in the same directory. A conflict or an unexpected link count stops publication. This fallback does not apply to credentials.
+On Linux, if exclusive rename is unsupported, download destinations may use exclusive hard-link creation in the same directory. A conflict or an unexpected link count stops publication. This fallback does not apply to credentials.
 
-New downloads write only a `.sha256` receipt in `.tdl-meta/` at the download root. Existing `.owner` files are left untouched. Keep this directory when backing up downloads. Partial downloads and their checkpoints stay next to the media.
-
-The worker reads a legacy receipt beside a file only when its central copy is absent. It leaves old receipts in place and refuses to bypass a damaged central receipt. Older workers cannot read the central directory. Before downgrading, stop the worker and restore the matching receipts beside each file, keeping their original names.
+New downloads write receipt rows to `receipts.db` in the engine profile folder next to `client.lock`. The engine asks the database first, then reads either kind of old receipt file when the row is absent. Old files stay in place and must be kept. A damaged database entry is never bypassed by an older copy. If the database cannot be opened, the engine stops with `open_receipts`. Restore it from a backup. Without one you can delete it, but downloading the files it recorded again then ends in `output_exists`. An older engine does not know the new receipts, so it stops with `output_exists` for those files instead of skipping them. Partial downloads and their checkpoints stay next to the media.
 
 Uploads keep local files, including after a complete confirmation. The legacy `cleanup=True` argument reports retained member IDs in `retained`. The worker rejects the old `cleanup` command. It checks the file before uploading and verifies the length and SHA-256 of the actual uploaded bytes before publishing. A mismatch stops publication. Only a confirmed upload can reuse a receipt after a path change, and all other payload fields must match. Preserve the journal. If a legacy entry cannot be matched after a rename, first restore the original path.
 
@@ -164,6 +162,8 @@ if page["next"] is not None:
 selected = await user.forum_topics(chat_id, ids=[1, 42])
 titles = {item["id"]: item["title"] for item in selected["topics"]}
 ```
+
+`history(chat_id, topic=42)` reads the messages of one topic only.
 
 The ID lookup accepts up to 100 positive IDs without a query or cursor. It omits deleted topics. A missing title is an empty string. For stable archive paths, use the chat ID and topic ID together. Titles may change or repeat.
 

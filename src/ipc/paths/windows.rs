@@ -73,8 +73,8 @@ impl Root {
         Ok(Self { path, _held: held })
     }
 
-    pub(super) fn meta_dir(&self, path: PathBuf, create: bool) -> Result<(PathBuf, File)> {
-        let held = dir(&path, create)?;
+    pub(super) fn meta_dir(&self, path: PathBuf) -> Result<(PathBuf, File)> {
+        let held = dir(&path, false)?;
         let actual = handle_path(&held)?;
         if actual.parent() != Some(self.path.as_path())
             || !actual

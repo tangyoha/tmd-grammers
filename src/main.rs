@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 #[cfg(any(windows, test))]
 use std::fs;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tdl_rust::{Result, classify, connections::FilePool, transfer};
+use tdl_rust::{Result, classify, connections::FilePool};
 
 struct Request {
     workdir: PathBuf,
