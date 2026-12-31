@@ -244,7 +244,10 @@ fn check_source(
     if let Some(scope) = &job.source_scope {
         scope.check(d.chat.forum, &m.peer_id, m.reply_to.as_ref())?;
     }
-    if d.chat.protected || m.noforwards || m.ttl_period.is_some() {
+    if m.ttl_period.is_some()
+        || ((d.chat.protected || m.noforwards)
+            && !(job.mode == Mode::Upload || (job.mode == Mode::Copy && member.media_id.is_none())))
+    {
         return Err("content_protected");
     }
     if m.grouped_id.map(|i| i.to_string()) != member.group_id || m.edit_date != member.edit_date {
@@ -385,9 +388,6 @@ impl Account<'_> {
         }
         if let Some(scope) = &job.source_scope {
             scope.check_forum(source.chat.forum)?;
-        }
-        if source.chat.protected {
-            return Err("content_protected");
         }
         if job.topic.is_some() && !dest.chat.forum {
             return Err("invalid_topic");
@@ -619,7 +619,7 @@ mod tests {
         use crate::user::{Chat, Permissions};
         use grammers_client::tl::{Deserializable, Serializable};
         use grammers_session::types::{PeerAuth, PeerId, PeerRef};
-        let d = Dialog {
+        let mut d = Dialog {
             chat: Chat {
                 id: "-1000000012345".into(),
                 kind: "supergroup",
@@ -644,7 +644,7 @@ mod tests {
                 media: vec![],
             },
         };
-        let job = Send {
+        let mut job = Send {
             operation_id: "a".repeat(64),
             source: d.chat.id.clone(),
             source_scope: Some(SourceScope {
@@ -669,28 +669,47 @@ mod tests {
         bytes.extend(peer.to_bytes());
         bytes.extend([0; 8]);
         let mut msg = t::Message::from_bytes(&bytes).unwrap();
-        let check = |m: &t::Message| {
-            check_source(
-                &d,
-                &d,
-                &job.members[0],
-                &e::Message::Message(m.clone()),
-                &job,
-            )
-            .map(|_| ())
+        let check = |d: &Dialog, job: &Send, m: &t::Message| {
+            check_source(d, d, &job.members[0], &e::Message::Message(m.clone()), job).map(|_| ())
         };
-        assert_eq!(check(&msg), Err("send_not_sent"));
+        assert_eq!(check(&d, &job, &msg), Err("send_not_sent"));
         msg.peer_id = e::Peer::Channel(t::PeerChannel { channel_id: 12346 });
-        assert_eq!(check(&msg), Err("source_changed"));
+        assert_eq!(check(&d, &job, &msg), Err("source_changed"));
         msg.peer_id = peer;
         let mut header = t::MessageReplyHeader::from_bytes(&[0; 4]).unwrap();
         header.forum_topic = true;
         header.reply_to_msg_id = Some(41);
         msg.reply_to = Some(header.clone().into());
-        assert_eq!(check(&msg), Ok(()));
+        assert_eq!(check(&d, &job, &msg), Ok(()));
         header.reply_to_top_id = Some(42);
         msg.reply_to = Some(header.into());
-        assert_eq!(check(&msg), Err("send_not_sent"));
+        assert_eq!(check(&d, &job, &msg), Err("send_not_sent"));
+        job.source_scope = None;
+        job.members[0].media_id = None;
+        job.members[0].size = None;
+        job.members[0].text = "text".into();
+        for (chat, message, ttl) in [
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(60)),
+        ] {
+            (d.chat.protected, msg.noforwards, msg.ttl_period) = (chat, message, ttl);
+            for (mode, media, allowed) in [
+                (Mode::Upload, None, ttl.is_none()),
+                (Mode::Copy, None, ttl.is_none()),
+                (Mode::Copy, Some("document:8"), false),
+                (Mode::Forward, None, false),
+            ] {
+                job.mode = mode;
+                job.members[0].media_id = media.map(Into::into);
+                let expected = if allowed {
+                    Ok(())
+                } else {
+                    Err("content_protected")
+                };
+                assert_eq!(check(&d, &job, &msg), expected);
+            }
+        }
     }
 
     #[test]
