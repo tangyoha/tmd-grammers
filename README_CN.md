@@ -163,6 +163,8 @@ selected = await user.forum_topics(chat_id, ids=[1, 42])
 titles = {item["id"]: item["title"] for item in selected["topics"]}
 ```
 
+`history(chat_id, topic=42)` 只读取一个话题里的消息。
+
 按编号查询时一次最多传入 100 个正整数，不能同时传关键词或游标。已删除的话题会略过，缺失标题返回空字符串。话题可同名、可改名，归档时建议用群 ID 和话题 ID 一起标识。
 
 消息包含布尔字段 `topic_created`。话题创建事件以自身消息 ID 作为 `topic_id`。其他论坛消息返回实际话题号，General 为 `1`。非论坛消息没有默认话题。跨群引用缺少可信根消息时不推断话题。服务消息只参与定位。

@@ -163,6 +163,8 @@ selected = await user.forum_topics(chat_id, ids=[1, 42])
 titles = {item["id"]: item["title"] for item in selected["topics"]}
 ```
 
+`history(chat_id, topic=42)` reads the messages of one topic only.
+
 The ID lookup accepts up to 100 positive IDs without a query or cursor. It omits deleted topics. A missing title is an empty string. For stable archive paths, use the chat ID and topic ID together. Titles may change or repeat.
 
 Messages include `topic_created`. A topic creation event uses its own message ID as `topic_id`. Other forum messages carry their actual topic ID, including `1` for General. Non-forum messages get no default topic. Cross-chat replies need a trusted topic root. Service messages only help locate the topic.

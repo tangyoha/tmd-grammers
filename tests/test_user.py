@@ -484,6 +484,17 @@ class UserPipeTests(CheckedLoop):
                     async for _ in client.history(11, cursor=3, observe=lambda *page: events.append(page)):
                         self.fail("unverified row")
         self.assertEqual(events, [])
+        with patch.object(client, "_query", return_value={"items": [], "next_cursor": None}) as rpc:
+            async for _ in client.history(11, topic=7):
+                pass
+        self.assertEqual(rpc.call_args.kwargs["page"]["topic"], 7)
+        with patch.object(client, "_query", return_value={"items": [], "next_cursor": None}) as rpc:
+            async for _ in client.history(11):
+                pass
+        self.assertNotIn("topic", rpc.call_args.kwargs["page"])
+        with self.assertRaisesRegex(ValueError, "invalid_message_id"):
+            async for _ in client.history(11, topic=0):
+                pass
 
     async def test_forum_topic_short_pages_and_deleted_ids_through_ipc(self):
         client = self.client("normal")

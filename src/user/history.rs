@@ -1,6 +1,9 @@
 use super::{Account, Dialog, Message, dto::senders, signed};
 use crate::{Result, telegram::complete};
-use grammers_client::tl::{enums as e, functions::messages as rpc};
+use grammers_client::{
+    InvocationError,
+    tl::{enums as e, functions::messages as rpc, types::messages as rows},
+};
 use grammers_session::types::PeerId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +21,8 @@ pub struct History {
     pub end: i32,
     pub ascending: bool,
     pub limit: usize,
+    #[serde(default)]
+    pub topic: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -28,7 +33,11 @@ pub struct Page {
 
 impl History {
     fn validate(&self) -> Result<()> {
-        if self.cursor < 0 || self.end < 0 || !(1..=LIMIT).contains(&self.limit) {
+        if self.cursor < 0
+            || self.end < 0
+            || !(1..=LIMIT).contains(&self.limit)
+            || self.topic.is_some_and(|topic| topic <= 0)
+        {
             return Err("invalid_range");
         }
         Ok(())
@@ -145,7 +154,7 @@ impl Account<'_> {
             hash: 0,
         };
         let mut items = self
-            .rows(&d, request, false)
+            .rows(&d, request, false, None)
             .await?
             .into_iter()
             .filter_map(|(_, item)| item)
@@ -188,7 +197,7 @@ impl Account<'_> {
             min_id: if h.ascending { h.cursor.max(1) - 1 } else { 0 },
             hash: 0,
         };
-        h.page(self.rows(&d, request, true).await?, PAGE_BYTES)
+        h.page(self.rows(&d, request, true, h.topic).await?, PAGE_BYTES)
     }
 
     async fn rows(
@@ -196,8 +205,39 @@ impl Account<'_> {
         d: &Dialog,
         request: rpc::GetHistory,
         whole: bool,
+        topic: Option<i32>,
     ) -> Result<Vec<(i32, Option<Message>)>> {
-        let answer = self.read(|| self.client.invoke(&request)).await?;
+        let answer = self
+            .read(|| async {
+                let Some(topic) = topic else {
+                    return self.client.invoke(&request).await;
+                };
+                let request = rpc::GetReplies {
+                    peer: request.peer.clone(),
+                    msg_id: topic,
+                    offset_id: request.offset_id,
+                    offset_date: request.offset_date,
+                    add_offset: request.add_offset,
+                    limit: request.limit,
+                    max_id: request.max_id,
+                    min_id: request.min_id,
+                    hash: request.hash,
+                };
+                match self.client.invoke(&request).await {
+                    // A deleted topic has no messages. The others can still be read.
+                    Err(InvocationError::Rpc(error)) if error.is("TOPIC_ID_INVALID") => {
+                        Ok(rows::Messages {
+                            messages: vec![],
+                            topics: vec![],
+                            chats: vec![],
+                            users: vec![],
+                        }
+                        .into())
+                    }
+                    answer => answer,
+                }
+            })
+            .await?;
         use e::messages::Messages::*;
         let (mut messages, users) = match answer {
             Messages(x) => (x.messages, x.users),
@@ -258,6 +298,7 @@ mod tests {
             end: 100,
             ascending: true,
             limit: 3,
+            topic: None,
         };
         let p = h
             .page(
@@ -267,6 +308,14 @@ mod tests {
             .unwrap();
         assert_eq!(p.next_cursor, Some(99));
         assert!(h.page(vec![(13, None)], PAGE_BYTES).is_err());
+        assert!(
+            History {
+                topic: Some(0),
+                ..h
+            }
+            .validate()
+            .is_err()
+        );
         assert_eq!(
             h.page(vec![(100, None)], PAGE_BYTES).unwrap().next_cursor,
             None
