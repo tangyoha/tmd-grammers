@@ -73,8 +73,8 @@ python -m tmd_grammers.login --proxy-port 7897
 
 | 系统 | 默认配置目录 | 需要保留的文件 |
 | --- | --- | --- |
-| Windows | `%USERPROFILE%\.telegram_media_downloader\default` | `grammers.dpapi`，由当前 Windows 用户的 DPAPI 保护 |
-| Linux 和 macOS | `$HOME/.telegram_media_downloader/default` | `grammers.vault` 和配套的 `profile.key` |
+| Windows | `%USERPROFILE%\.telegram_media_downloader\default` | `grammers.dpapi`，由当前 Windows 用户的 DPAPI 保护，以及 `receipts.db` |
+| Linux 和 macOS | `$HOME/.telegram_media_downloader/default` | `grammers.vault`、配套的 `profile.key` 和 `receipts.db` |
 
 - Linux 和 macOS 可用绝对路径 `TMD_PROFILE_DIR`、`TMD_KEY_FILE` 分开指定配置目录和密钥文件。目录权限设为 `0700`，文件设为 `0600`。密文和密钥应分开备份。若密钥丢失，需恢复原密钥才能启动。
 - 跨系统或更换 Windows 用户时请独立登录。不要复制同一份授权并发登录。
@@ -142,13 +142,11 @@ python -m tmd_grammers.reconcile sessions/user-v2.db
 
 只需处理带 `"review": true` 的行。`--confirmed` 按成员顺序登记核实过的目标消息 ID。`--verified-absent` 允许下一次 `retry=True` 沿用原随机号重新发送。带 `"active": true` 的行仍有票据，请先正常启动一次应用，由引擎给出结果。启动后仍是 `active`，说明引擎读不出自己的记录，请保留文件并跳过这条消息。不要手动修改数据表。
 
-引擎提交已完成文件和回执时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
+引擎提交已完成文件时会保护已有目标。[Windows](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) 使用打开的文件句柄，Linux 使用 `renameat2(RENAME_NOREPLACE)`，macOS 使用 `renameatx_np(RENAME_EXCL)`。遇到路径越界、目标冲突或文件系统不支持独占提交时，引擎会停止操作并保留可恢复状态。
 
-Linux 挂载不支持独占改名时，下载文件和回执可通过同目录硬链接独占创建。遇到冲突或链接数异常会停止提交。凭据存储不走此回退。
+Linux 挂载不支持独占改名时，下载文件可通过同目录硬链接独占创建。遇到冲突或链接数异常会停止提交。凭据存储不走此回退。
 
-新下载只在下载根目录的 `.tdl-meta/` 下写入 `.sha256` 校验回执，已有的 `.owner` 文件原样保留。备份下载内容时请一并保留该目录。未完成的文件和续传断点仍保存在媒体所在目录。
-
-引擎优先读取集中存放的回执。只有对应回执不存在时才读取媒体旁的旧回执，旧回执不会自动迁移。集中回执损坏时，引擎会拒绝使用旧副本。旧版引擎无法读取集中目录。回退前请先停止程序，再按原名将对应回执放回各自的媒体目录。
+新下载将校验回执写入引擎配置目录中、`client.lock` 旁的 `receipts.db`。引擎先查询数据库，数据库没有对应行时才读取两种旧回执文件。旧文件始终保留且必须备份。数据库条目损坏时不会绕过它去使用旧副本。数据库无法打开时，引擎停止并返回 `open_receipts`，请从备份恢复。没有备份时可以删除它，此后重新下载它记录过的文件会返回 `output_exists`。旧版引擎不认识新回执，因此会对这些文件停止并返回 `output_exists`，而不会跳过它们。未完成的文件和续传断点仍保存在媒体所在目录。
 
 上传后始终保留本地文件，包括完整确认成功的上传。旧参数 `cleanup=True` 仅在 `retained` 中返回保留的成员消息 ID。引擎拒绝旧的 `cleanup` 命令。上传前先校验文件，发布前再核对实际上传字节的长度和 SHA-256，不符时停止发布。仅当其余载荷完全一致时，已确认上传才允许换路径复用回执。请保留账本。旧记录改名后无法匹配时，应先恢复原路径。
 

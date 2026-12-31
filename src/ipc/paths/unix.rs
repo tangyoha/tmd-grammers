@@ -106,9 +106,9 @@ impl Root {
             _held: vec![dir],
         })
     }
-    pub(super) fn meta_dir(&self, path: PathBuf, create: bool) -> Result<(PathBuf, File)> {
+    pub(super) fn meta_dir(&self, path: PathBuf) -> Result<(PathBuf, File)> {
         verify_dir(&self._held[0], &self.path)?;
-        let dir = descend(&self._held[0], META.as_ref(), create)?;
+        let dir = descend(&self._held[0], META.as_ref(), false)?;
         verify_dir(&dir, &path)?;
         Ok((path, dir))
     }

@@ -1,6 +1,6 @@
 use super::{
     Service,
-    paths::{self, Output, Receipts},
+    paths::{self, Output, ReceiptDb, Receipts},
 };
 use crate::{Result, queue};
 use serde::{Deserialize, Serialize};
@@ -61,11 +61,21 @@ pub(super) fn receipt(path: &Path, key: &str) -> PathBuf {
     path.with_file_name(format!(".tdl-{key}.sha256"))
 }
 
+fn verify_digest(expected: &str, digest: [u8; 32]) -> Result<()> {
+    (expected == queue::hex_digest(digest))
+        .then_some(())
+        .ok_or("sha256_mismatch")
+}
+
 pub(super) fn expected_digest(
+    db: &ReceiptDb,
     receipts: &Receipts,
     path: &Path,
     key: &str,
 ) -> Result<Option<String>> {
+    if let Some(digest) = db.get(key)? {
+        return Ok(Some(digest));
+    }
     let Some(mut file) = receipts.open(&receipt(path, key))? else {
         return Ok(None);
     };
@@ -81,19 +91,20 @@ pub(super) fn expected_digest(
     Ok(Some(digest.to_ascii_lowercase()))
 }
 
-fn verifier(root: &paths::Root, path: &Path, key: &str) -> Result<transfer::CheckDigest> {
+fn verifier(
+    db: &ReceiptDb,
+    root: &paths::Root,
+    path: &Path,
+    key: &str,
+) -> Result<transfer::CheckDigest> {
     // A legacy checkpoint may already have a valid digest on a read-only root.
-    if let Some(hash) = expected_digest(&root.receipts(false)?, path, key)? {
-        return Ok(Box::new(move |digest| {
-            queue::Check::Expected(hash).verify(digest)
-        }));
+    if let Some(hash) = expected_digest(db, &root.receipts()?, path, key)? {
+        return Ok(Box::new(move |digest| verify_digest(&hash, digest)));
     }
-    let receipts = root.receipts(true)?;
-    let legacy = receipt(path, key);
-    // The blocking verifier may outlive a cancelled request. Keep the
-    // directory pinned and resolve the write target just before publication.
+    let db = db.clone();
+    let key = key.to_owned();
     Ok(Box::new(move |digest| {
-        queue::Check::Record(receipts.target(&legacy)?).verify(digest)
+        db.put(&key, &queue::hex_digest(digest))
     }))
 }
 
@@ -128,7 +139,7 @@ fn complete(
         return Err("size_mismatch");
     }
     let digest = hash.finalize().into();
-    queue::Check::Expected(expected).verify(digest)?;
+    verify_digest(&expected, digest)?;
     Ok(Some(
         json!({"bytes":size,"sha256":queue::hex_digest(digest),"skipped":true,"reused_bytes":size}),
     ))
@@ -206,7 +217,7 @@ impl Service<'_> {
         let target = transfer::Target {
             path: &out.path,
             directory: Some(out.clone()),
-            check: Some(verifier(&self.root, &out.path, key)?),
+            check: Some(verifier(&self.receipts, &self.root, &out.path, key)?),
         };
         let mut last = None;
         let prior = accounting.retries.get();
@@ -255,7 +266,7 @@ impl Service<'_> {
         let (cancel, verify_stop) = watch::channel(false);
         let work = async {
             let locked = out.clone();
-            let verify = expected_digest(&self.root.receipts(false)?, &out.path, &key)?;
+            let verify = expected_digest(&self.receipts, &self.root.receipts()?, &out.path, &key)?;
             let size = item.size;
             if let Some(done) = tokio::task::spawn_blocking(move || {
                 complete(&locked.path, verify, size, verify_stop)
@@ -321,16 +332,18 @@ mod tests {
             let first = root.output(&item.path, true).unwrap();
             let key = item.key(55, first.stable()).unwrap();
             fs::write(&first.path, b"data").unwrap();
-            verifier(&root, &first.path, &key).unwrap()(hash.into()).unwrap();
+            let db = ReceiptDb::open(&profile).unwrap();
+            verifier(&db, &root, &first.path, &key).unwrap()(hash.into()).unwrap();
             assert!(!receipt(&first.path, &key).exists());
         }
         {
             let root = paths::Root::open(&media, &profile).unwrap();
-            let receipts = root.receipts(false).unwrap();
+            let receipts = root.receipts().unwrap();
             let check = |item: &Item| {
                 let out = root.output(&item.path, false)?;
                 let key = item.key(55, out.stable())?;
-                let expected = expected_digest(&receipts, &out.path, &key)?;
+                let db = ReceiptDb::open(&profile).unwrap();
+                let expected = expected_digest(&db, &receipts, &out.path, &key)?;
                 complete(&out.path, expected, item.size, watch::channel(false).1)
             };
             assert_eq!(check(&item).unwrap().unwrap()["skipped"], true);
@@ -359,14 +372,15 @@ mod tests {
             let out = root.output("chat/2026/item.jpg", true).unwrap();
             let legacy = receipt(&out.path, "old");
             let central = meta.join(".tdl-old.sha256");
-            let read = || expected_digest(&root.receipts(false)?, &out.path, "old");
+            let db = ReceiptDb::open(&profile).unwrap();
+            let read = || expected_digest(&db, &root.receipts()?, &out.path, "old");
             let skip = || complete(&out.path, read()?, 4, watch::channel(false).1);
             fs::write(&out.path, b"data").unwrap();
             assert_eq!(skip(), Err("output_exists"));
             let hash = format!("{:x}", Sha256::digest(b"data"));
             fs::write(&legacy, &hash).unwrap();
             assert_eq!(skip().unwrap().unwrap()["skipped"], true);
-            let verify = verifier(&root, &out.path, "old").unwrap();
+            let verify = verifier(&db, &root, &out.path, "old").unwrap();
             verify(Sha256::digest(b"data").into()).unwrap();
             assert!(!meta.exists());
 
@@ -389,26 +403,6 @@ mod tests {
             assert_eq!(fs::read_to_string(legacy).unwrap(), hash);
             assert!(skip().unwrap().is_some());
         }
-        fs::remove_dir_all(tmp).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn receipt_publication_rejects_a_replaced_directory() {
-        use std::fs;
-        let tmp = std::env::temp_dir().join(format!("tmd-move-{}", getrandom::u64().unwrap()));
-        let profile = tmp.join("profile");
-        let media = tmp.join("media");
-        let meta = media.join(".tdl-meta");
-        fs::create_dir_all(&profile).unwrap();
-        let root = paths::Root::open(&media, &profile).unwrap();
-        let out = root.output("file.dat", true).unwrap();
-        let verify = verifier(&root, &out.path, "test").unwrap();
-        fs::rename(&meta, media.join("moved")).unwrap();
-        fs::create_dir(&meta).unwrap();
-        assert_eq!(verify([1; 32]), Err("unsafe_path"));
-        assert_eq!(fs::read_dir(&meta).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(media.join("moved")).unwrap().count(), 0);
         fs::remove_dir_all(tmp).unwrap();
     }
 

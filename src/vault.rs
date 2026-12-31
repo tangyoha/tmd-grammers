@@ -154,6 +154,7 @@ fn check_key_name(dir: &Path, path: &Path) -> Result<()> {
         "grammers-cooldown-ms",
         "grammers-cooldown-ms.pending",
         "pyrogram.dpapi",
+        "receipts.db",
     ];
     // Compare directory identity, including macOS /var and /private/var aliases.
     // This check can only reject a key; load_key still checks every component.

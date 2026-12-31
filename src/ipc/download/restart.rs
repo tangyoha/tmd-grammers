@@ -16,7 +16,6 @@ const TAIL: usize = 123;
 const SIZE: usize = 7 * BLOCK + TAIL;
 const CHILD: &str = "TDL_TEST_QUEUE_EXIT";
 const IDENTITY: &str = "tmd-v2:offline";
-const RECEIPT: &str = ".tdl-offline.sha256";
 const OUTPUT: &str = "测试 文件 2.bin";
 
 fn payload() -> Vec<u8> {
@@ -27,7 +26,8 @@ async fn attempt(dir: &Path, stage: &str) {
     let root = paths::Root::open(&dir.join("media"), &dir.join("profile")).unwrap();
     let out = Arc::new(root.output(&format!("chat/{OUTPUT}"), true).unwrap());
     let path = out.path.clone();
-    let verify = verifier(&root, &path, "offline").unwrap();
+    let db = paths::ReceiptDb::open(&dir.join("profile")).unwrap();
+    let verify = verifier(&db, &root, &path, "offline").unwrap();
     assert_eq!(
         transfer::checkpoint_block(
             &path,
@@ -91,7 +91,7 @@ async fn attempt(dir: &Path, stage: &str) {
         .unwrap();
     assert_eq!(stage, "finish");
     assert_eq!(result.verified_sha256, Some(expected));
-    let verify = expected_digest(&root.receipts(false).unwrap(), &path, "offline").unwrap();
+    let verify = expected_digest(&db, &root.receipts().unwrap(), &path, "offline").unwrap();
     let (_, stop) = watch::channel(false);
     assert!(
         complete(&path, verify, SIZE as u64, stop)
@@ -148,8 +148,7 @@ async fn resume_across_process_exits() {
 
     // Leave only odd parts, including the short tail, on disk.
     interrupt("sparse", 41);
-    let receipt = meta.join(RECEIPT);
-    assert!(!receipt.exists());
+    assert!(!meta.exists());
     for entry in fs::read_dir(&chat).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|s| s != "part") {
@@ -164,29 +163,17 @@ async fn resume_across_process_exits() {
         }
     }
     interrupt("receipt", 42);
-    assert!(
-        !chat.join(RECEIPT).exists(),
-        "digest leaked into the media folder"
-    );
+    let db = paths::ReceiptDb::open(&dir.join("profile")).unwrap();
     assert_eq!(
-        fs::read_to_string(&receipt).unwrap(),
-        format!("{:x}", Sha256::digest(payload()))
+        db.get("offline").unwrap(),
+        Some(format!("{:x}", Sha256::digest(payload())))
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&receipt).unwrap().permissions().mode() & 0o077,
-            0
-        );
-    }
     attempt(&dir, "finish").await;
     assert_eq!(fs::read(chat.join(OUTPUT)).unwrap(), payload());
     fs::remove_file(chat.join(OUTPUT)).unwrap();
-    fs::remove_file(receipt).unwrap();
     fs::remove_dir(chat).unwrap(); // All partials and locks must have gone.
-    fs::remove_dir(meta).unwrap();
     fs::remove_dir(dir.join("media")).unwrap();
+    fs::remove_file(dir.join("profile/receipts.db")).unwrap();
     fs::remove_dir(dir.join("profile")).unwrap();
     fs::remove_dir(dir).unwrap();
 }

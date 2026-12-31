@@ -11,10 +11,16 @@ use std::{
 };
 
 impl paths::Root {
-    fn local(&self, user_id: i64, item: &Item, sha256: &str) -> Result<File> {
+    fn local(
+        &self,
+        db: &paths::ReceiptDb,
+        user_id: i64,
+        item: &Item,
+        sha256: &str,
+    ) -> Result<File> {
         let out = self.output(&item.path, false)?;
         let key = item.key(user_id, out.stable())?;
-        let Some(digest) = download::expected_digest(&self.receipts(false)?, &out.path, &key)?
+        let Some(digest) = download::expected_digest(db, &self.receipts()?, &out.path, &key)?
         else {
             return Err("missing_receipt");
         };
@@ -52,7 +58,8 @@ impl Service<'_> {
                                 size: member.size.ok_or("unknown_size")?,
                                 path: local.path.clone(),
                             };
-                            self.root.local(self.user.id, &item, &local.sha256)
+                            self.root
+                                .local(&self.receipts, self.user.id, &item, &local.sha256)
                         },
                         |message_id, bytes, total| {
                             if bytes == total
@@ -87,6 +94,7 @@ mod tests {
         fs::create_dir_all(&profile).unwrap();
         {
             let root = paths::Root::open(&tmp.join("media"), &profile).unwrap();
+            let db = paths::ReceiptDb::open(&profile).unwrap();
             let item = Item {
                 peer: "-1001234567890".into(),
                 message_id: 12,
@@ -99,46 +107,50 @@ mod tests {
             let sha256 = format!("{:x}", Sha256::digest(b"data"));
             fs::write(&out.path, b"data").unwrap();
             assert_eq!(
-                root.local(55, &item, &sha256).unwrap_err(),
+                root.local(&db, 55, &item, &sha256).unwrap_err(),
                 "missing_receipt"
             );
             let legacy = download::receipt(&out.path, &key);
             fs::write(&legacy, &sha256).unwrap();
-            assert!(root.local(55, &item, &sha256).is_ok());
+            assert!(root.local(&db, 55, &item, &sha256).is_ok());
             assert_eq!(
-                root.local(56, &item, &sha256).unwrap_err(),
+                root.local(&db, 56, &item, &sha256).unwrap_err(),
                 "missing_receipt"
             );
             let mut wrong = item.clone();
             wrong.media_id = "document:43".into();
             assert_eq!(
-                root.local(55, &wrong, &sha256).unwrap_err(),
+                root.local(&db, 55, &wrong, &sha256).unwrap_err(),
                 "missing_receipt"
             );
             assert_eq!(
-                root.local(55, &item, &"0".repeat(64)).unwrap_err(),
+                root.local(&db, 55, &item, &"0".repeat(64)).unwrap_err(),
                 "sha256_mismatch"
             );
 
-            let receipts = root.receipts(true).unwrap();
-            let central = receipts.target(&legacy).unwrap();
+            let meta = tmp.join("media/.tdl-meta");
+            fs::create_dir(&meta).unwrap();
+            let central = meta.join(legacy.file_name().unwrap());
             // A conflicting central digest always takes priority over the legacy copy.
             fs::write(&central, "0".repeat(64)).unwrap();
             assert_eq!(
-                root.local(55, &item, &sha256).unwrap_err(),
+                root.local(&db, 55, &item, &sha256).unwrap_err(),
                 "sha256_mismatch"
             );
             fs::write(&central, &sha256).unwrap();
             let marker = central.with_extension("owner");
             fs::write(&marker, b"legacy").unwrap();
-            assert!(root.local(55, &item, &sha256).is_ok());
+            assert!(root.local(&db, 55, &item, &sha256).is_ok());
             let request = json!({"op":"cleanup","args":{"item":item,"sha256":sha256}});
             assert!(serde_json::from_value::<super::super::Command>(request).is_err());
             assert_eq!(fs::read(&out.path).unwrap(), b"data");
             assert_eq!(fs::read(marker).unwrap(), b"legacy");
 
             fs::write(&out.path, b"short").unwrap();
-            assert_eq!(root.local(55, &item, &sha256).unwrap_err(), "size_mismatch");
+            assert_eq!(
+                root.local(&db, 55, &item, &sha256).unwrap_err(),
+                "size_mismatch"
+            );
         }
         fs::remove_dir_all(tmp).unwrap();
     }

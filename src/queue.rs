@@ -1,18 +1,7 @@
-//! Verified download receipts and one account-wide retry budget.
+//! One account-wide retry budget.
 use crate::{FilePool, Result};
-use std::{
-    collections::VecDeque,
-    fs::OpenOptions,
-    io::Write,
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
-#[derive(Clone)]
-pub enum Check {
-    Expected(String),
-    Record(PathBuf),
-}
 
 pub fn hex_digest(digest: [u8; 32]) -> String {
     use std::fmt::Write;
@@ -23,67 +12,6 @@ pub fn hex_digest(digest: [u8; 32]) -> String {
     text
 }
 
-impl Check {
-    pub fn verify(&self, digest: [u8; 32]) -> Result<()> {
-        let actual = hex_digest(digest);
-        match self {
-            Self::Expected(expected) if expected == &actual => Ok(()),
-            Self::Expected(_) => Err("sha256_mismatch"),
-            Self::Record(path) => {
-                // A crash before publication leaves either no receipt or a
-                // complete digest against which the checkpoint can be checked.
-                let nonce = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| "system_time")?
-                    .as_nanos();
-                let tmp = path.with_extension(format!("{}.{nonce}.tmp", std::process::id()));
-                let mut options = OpenOptions::new();
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-                    };
-                    options
-                        .access_mode(FILE_GENERIC_WRITE | DELETE)
-                        .share_mode(FILE_SHARE_READ)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options
-                    .create_new(true)
-                    .write(true)
-                    .open(&tmp)
-                    .map_err(|_| "write_queue_hash")?;
-                let result = file
-                    .write_all(actual.as_bytes())
-                    .and_then(|_| file.sync_all());
-                #[cfg(windows)]
-                {
-                    if result.is_err() || crate::transfer::publish_open(&file, path).is_err() {
-                        let _ = crate::transfer::unlink_open(&file);
-                        return Err("write_queue_hash");
-                    }
-                    Ok(())
-                }
-                #[cfg(unix)]
-                {
-                    if result.is_err()
-                        || crate::transfer::publish_download(&file, &tmp, path).is_err()
-                    {
-                        let _ = crate::transfer::unlink_unix(&file, &tmp);
-                        return Err("write_queue_hash");
-                    }
-                    Ok(())
-                }
-            }
-        }
-    }
-}
 fn retryable(error: &str) -> bool {
     matches!(
         error,

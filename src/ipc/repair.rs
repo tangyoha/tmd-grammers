@@ -68,9 +68,10 @@ pub(crate) fn repair(
         return Err("invalid_repair");
     }
     let locked = paths::Root::open_scoped(root, profile, false)?;
+    let db = paths::ReceiptDb::open(profile)?;
     let output = locked.output(relative, false)?;
     let name = &output.path;
-    let expected = download::expected_digest(&locked.receipts(false)?, name, key)
+    let expected = download::expected_digest(&db, &locked.receipts()?, name, key)
         .map_err(|err| match err {
             "read_queue_hash" | "invalid_queue_hash" => "invalid_receipt",
             other => other,
