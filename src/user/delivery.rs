@@ -244,9 +244,8 @@ fn check_source(
     if let Some(scope) = &job.source_scope {
         scope.check(d.chat.forum, &m.peer_id, m.reply_to.as_ref())?;
     }
-    if m.ttl_period.is_some()
-        || ((d.chat.protected || m.noforwards)
-            && !(job.mode == Mode::Upload || (job.mode == Mode::Copy && member.media_id.is_none())))
+    if (d.chat.protected || m.noforwards)
+        && !(job.mode == Mode::Upload || (job.mode == Mode::Copy && member.media_id.is_none()))
     {
         return Err("content_protected");
     }
@@ -680,6 +679,7 @@ mod tests {
         header.forum_topic = true;
         header.reply_to_msg_id = Some(41);
         msg.reply_to = Some(header.clone().into());
+        msg.ttl_period = Some(60); // The chat deletes old messages. Its members may forward them.
         assert_eq!(check(&d, &job, &msg), Ok(()));
         header.reply_to_top_id = Some(42);
         msg.reply_to = Some(header.into());
@@ -688,15 +688,11 @@ mod tests {
         job.members[0].media_id = None;
         job.members[0].size = None;
         job.members[0].text = "text".into();
-        for (chat, message, ttl) in [
-            (true, false, None),
-            (false, true, None),
-            (false, false, Some(60)),
-        ] {
-            (d.chat.protected, msg.noforwards, msg.ttl_period) = (chat, message, ttl);
+        for (chat, message) in [(true, false), (false, true)] {
+            (d.chat.protected, msg.noforwards) = (chat, message);
             for (mode, media, allowed) in [
-                (Mode::Upload, None, ttl.is_none()),
-                (Mode::Copy, None, ttl.is_none()),
+                (Mode::Upload, None, true),
+                (Mode::Copy, None, true),
                 (Mode::Copy, Some("document:8"), false),
                 (Mode::Forward, None, false),
             ] {
