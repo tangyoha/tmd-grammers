@@ -173,6 +173,7 @@ async fn resume_across_process_exits() {
     fs::remove_file(chat.join(OUTPUT)).unwrap();
     fs::remove_dir(chat).unwrap(); // All partials and locks must have gone.
     fs::remove_dir(dir.join("media")).unwrap();
+    drop(db);
     fs::remove_file(dir.join("profile/receipts.db")).unwrap();
     fs::remove_dir(dir.join("profile")).unwrap();
     fs::remove_dir(dir).unwrap();
